@@ -20,8 +20,9 @@ use windows_capture::frame::Frame;
 use super::ComApartment;
 
 const SURFACE_COUNT: usize = 16;
-const QUEUE_CAPACITY: usize = 8;
+pub(super) const QUEUE_CAPACITY: usize = 8;
 const NOMINAL_FPS: u32 = 120;
+const SOFTWARE_NOMINAL_FPS: u32 = 30;
 const LAST_FRAME_DURATION: i64 = 10_000_000 / NOMINAL_FPS as i64;
 
 struct Surface {
@@ -29,9 +30,9 @@ struct Surface {
     view: ID3D11VideoProcessorOutputView,
 }
 
-struct VideoFrame {
-    surface: Surface,
-    pts: i64,
+pub(super) struct VideoFrame<T> {
+    pub data: T,
+    pub pts: i64,
 }
 
 #[implement(IMFAsyncCallback)]
@@ -57,7 +58,7 @@ pub struct Encoder {
     converter: Converter,
     free: Receiver<Surface>,
     recycle: SyncSender<Surface>,
-    frames: SyncSender<VideoFrame>,
+    frames: SyncSender<VideoFrame<Surface>>,
     worker: JoinHandle<Result<()>>,
 }
 
@@ -90,9 +91,16 @@ impl Encoder {
             .spawn(move || {
                 let _com = ComApartment::new()?;
                 let _mf = MediaFoundation::start()?;
-                let (writer, stream) = open_video(&path, &device, width, height, h264)?;
+                let (writer, stream) = open_video(&path, Some(&device), width, height, h264)?;
                 if ready.send(()).is_ok() {
-                    write_video(&writer, stream, pending, &worker_recycle)?;
+                    write_video(
+                        &writer,
+                        stream,
+                        pending,
+                        |writer, stream, frame, duration| {
+                            write_sample(writer, stream, frame, duration, &worker_recycle)
+                        },
+                    )?;
                 }
                 Ok(())
             })?;
@@ -134,12 +142,12 @@ impl Encoder {
             }
         };
         self.converter.convert(frame, &surface)?;
-        match self.frames.try_send(VideoFrame { surface, pts }) {
+        match self.frames.try_send(VideoFrame { data: surface, pts }) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(frame)) => {
                 // No sample owns this surface. The next conversion uses the same D3D context.
                 self.recycle
-                    .try_send(frame.surface)
+                    .try_send(frame.data)
                     .context("Returning the unused NV12 surface")?;
                 Ok(false)
             }
@@ -276,10 +284,10 @@ impl Converter {
     }
 }
 
-struct MediaFoundation;
+pub(super) struct MediaFoundation;
 
 impl MediaFoundation {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }?;
         Ok(Self)
     }
@@ -291,25 +299,28 @@ impl Drop for MediaFoundation {
     }
 }
 
-fn open_video(
+pub(super) fn open_video(
     path: &Path,
-    device: &ID3D11Device,
+    device: Option<&ID3D11Device>,
     width: u32,
     height: u32,
     h264: bool,
 ) -> Result<(IMFSinkWriter, u32)> {
     let url: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let nominal_fps = device.map_or(SOFTWARE_NOMINAL_FPS, |_| NOMINAL_FPS);
     unsafe {
-        let mut token = 0;
-        let mut manager = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-        let manager = manager.context("Creating the Media Foundation D3D manager")?;
-        manager.ResetDevice(device, token)?;
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 3)?;
         let attrs = attrs.context("Creating sink writer attributes")?;
-        attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
-        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        if let Some(device) = device {
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("Creating the Media Foundation D3D manager")?;
+            manager.ResetDevice(device, token)?;
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        }
         attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
         let writer = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &attrs)
             .context("Creating the MP4 sink writer")?;
@@ -321,10 +332,11 @@ fn open_video(
             },
             width,
             height,
+            nominal_fps,
         )?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, 40_000_000)?;
         let stream = writer.AddStream(&output)?;
-        let input = video_type(&MFVideoFormat_NV12, width, height)?;
+        let input = video_type(&MFVideoFormat_NV12, width, height, nominal_fps)?;
         input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
         writer
             .SetInputMediaType(stream, &input, None)
@@ -334,7 +346,7 @@ fn open_video(
     }
 }
 
-fn video_type(subtype: &GUID, width: u32, height: u32) -> Result<IMFMediaType> {
+fn video_type(subtype: &GUID, width: u32, height: u32, nominal_fps: u32) -> Result<IMFMediaType> {
     unsafe {
         let media = MFCreateMediaType()?;
         media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -343,7 +355,7 @@ fn video_type(subtype: &GUID, width: u32, height: u32) -> Result<IMFMediaType> {
             &MF_MT_FRAME_SIZE,
             (u64::from(width) << 32) | u64::from(height),
         )?;
-        media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(NOMINAL_FPS) << 32) | 1)?;
+        media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(nominal_fps) << 32) | 1)?;
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1_u64 << 32) | 1)?;
         media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -354,33 +366,33 @@ fn video_type(subtype: &GUID, width: u32, height: u32) -> Result<IMFMediaType> {
     }
 }
 
-fn write_video(
+pub(super) fn write_video<T>(
     writer: &IMFSinkWriter,
     stream: u32,
-    pending: Receiver<VideoFrame>,
-    free: &SyncSender<Surface>,
+    pending: Receiver<VideoFrame<T>>,
+    mut write: impl FnMut(&IMFSinkWriter, u32, VideoFrame<T>, i64) -> Result<()>,
 ) -> Result<()> {
     let mut frames = pending.into_iter();
     let mut current = frames.next().context("No video frames were captured")?;
     for next in frames {
         let duration = (next.pts - current.pts).max(1);
-        write_sample(writer, stream, current, duration, free)?;
+        write(writer, stream, current, duration)?;
         current = next;
     }
-    write_sample(writer, stream, current, LAST_FRAME_DURATION, free)?;
+    write(writer, stream, current, LAST_FRAME_DURATION)?;
     unsafe { writer.Finalize() }.context("Finalizing the MP4 video")
 }
 
 fn write_sample(
     writer: &IMFSinkWriter,
     stream: u32,
-    frame: VideoFrame,
+    frame: VideoFrame<Surface>,
     duration: i64,
     free: &SyncSender<Surface>,
 ) -> Result<()> {
     unsafe {
         let buffer =
-            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &frame.surface.texture, 0, false)?;
+            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &frame.data.texture, 0, false)?;
         let buffer_2d: IMF2DBuffer = buffer.cast()?;
         buffer.SetCurrentLength(buffer_2d.GetContiguousLength()?)?;
         let tracked = MFCreateTrackedSample()?;
@@ -391,7 +403,7 @@ fn write_sample(
         // The encoder may retain the GPU buffer after WriteSample returns.
         let recycle: IMFAsyncCallback = RecycleSurface {
             free: free.clone(),
-            surface: Mutex::new(Some(frame.surface)),
+            surface: Mutex::new(Some(frame.data)),
         }
         .into();
         tracked.SetAllocator(&recycle, None::<&IUnknown>)?;

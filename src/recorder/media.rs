@@ -23,7 +23,7 @@ use windows_capture::settings::*;
 use windows_capture::window::Window;
 
 use super::events::{Event, Events, SessionEnd};
-use super::{Clock, ComApartment, nv12_encoder, video_encoder};
+use super::{Clock, ComApartment, nv12_encoder, software_encoder, video_encoder};
 use crate::audio_timeline::align_packet;
 
 pub struct VideoSettings {
@@ -36,6 +36,7 @@ pub struct VideoSettings {
 
 enum Encoder {
     Nv12(nv12_encoder::Encoder),
+    Software(software_encoder::Encoder),
     Buffered(video_encoder::Encoder),
 }
 
@@ -51,18 +52,24 @@ impl Encoder {
         ) {
             Ok(encoder) => Ok(Self::Nv12(encoder)),
             // A timed-out worker may still be opening the same output file.
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut) =>
-            {
-                Err(error)
-            }
+            Err(error) if is_startup_timeout(&error) => Err(error),
             Err(error) => {
-                eprintln!("Direct NV12 encoding unavailable; using buffered encoding: {error:#}");
-                video_encoder::Encoder::start(size, path, h264)
-                    .map(Self::Buffered)
-                    .context("Preparing buffered video encoder")
+                eprintln!("Direct NV12 encoding unavailable: {error:#}");
+                match software_encoder::Encoder::start(size, path.clone(), h264) {
+                    Ok(encoder) => {
+                        eprintln!("Using the software NV12 sink writer");
+                        Ok(Self::Software(encoder))
+                    }
+                    Err(error) if is_startup_timeout(&error) => Err(error),
+                    Err(error) => {
+                        eprintln!(
+                            "Software NV12 encoding unavailable; using buffered encoding: {error:#}"
+                        );
+                        video_encoder::Encoder::start(size, path, h264)
+                            .map(Self::Buffered)
+                            .context("Preparing buffered video encoder")
+                    }
+                }
             }
         }
     }
@@ -70,13 +77,15 @@ impl Encoder {
     fn is_finished(&self) -> bool {
         match self {
             Self::Nv12(encoder) => encoder.is_finished(),
+            Self::Software(encoder) => encoder.is_finished(),
             Self::Buffered(encoder) => encoder.is_finished(),
         }
     }
 
-    fn enqueue(&mut self, frame: &Frame<'_>, pts: i64) -> Result<bool> {
+    fn enqueue(&mut self, frame: &mut Frame<'_>, pts: i64) -> Result<bool> {
         match self {
             Self::Nv12(encoder) => encoder.enqueue(frame, pts),
+            Self::Software(encoder) => encoder.enqueue(frame, pts),
             Self::Buffered(encoder) => encoder.enqueue(frame, TimeSpan { Duration: pts }),
         }
     }
@@ -84,9 +93,16 @@ impl Encoder {
     fn finish(self) -> Result<()> {
         match self {
             Self::Nv12(encoder) => encoder.finish(),
+            Self::Software(encoder) => encoder.finish(),
             Self::Buffered(encoder) => encoder.finish(),
         }
     }
+}
+
+fn is_startup_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 pub struct Video {
@@ -134,7 +150,9 @@ impl Video {
     }
 
     pub fn encoder_finished(&self) -> bool {
-        self.encoder.as_ref().is_some_and(|(_, encoder)| encoder.is_finished())
+        self.encoder
+            .as_ref()
+            .is_some_and(|(_, encoder)| encoder.is_finished())
     }
 
     pub fn finish(&mut self) -> VideoResult {
@@ -333,7 +351,12 @@ fn capture_audio(
     let reader = client.get_audiocaptureclient()?;
     let stride = format.get_blockalign() as usize;
     let sample_rate = u64::from(format.get_samplespersec());
-    let device_period_qpc = clock.hns_to_qpc(period.max(0) as u64);
+    let stream_latency = client.get_stream_latency().unwrap_or(period).max(period);
+    // Loopback can expose audio before the render endpoint plays it. Allow the
+    // stream latency, one scheduling period, and a millisecond of wake jitter.
+    let timestamp_lead_qpc = clock
+        .hns_to_qpc(stream_latency.saturating_add(period).max(0) as u64)
+        .saturating_add(clock.hz.div_ceil(1_000));
     let mut buffer = vec![0; client.get_buffer_size()? as usize * stride];
     let mut wav = Wav::create(path, &format)?;
     client.start_stream()?;
@@ -368,7 +391,7 @@ fn capture_audio(
                 // A loopback packet can arrive before the render timestamp reported for it.
                 let packet_qpc = (u128::from(samples) * u128::from(clock.hz))
                     .div_ceil(u128::from(sample_rate)) as u64;
-                let max_timestamp_lead = packet_qpc.saturating_add(device_period_qpc);
+                let max_timestamp_lead = packet_qpc.saturating_add(timestamp_lead_qpc);
                 let qpc = (!timestamp_error && info.timestamp > 0)
                     .then(|| clock.hns_to_qpc(info.timestamp))
                     .filter(|&qpc| qpc <= received.saturating_add(max_timestamp_lead));

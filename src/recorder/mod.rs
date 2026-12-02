@@ -3,6 +3,7 @@ mod input;
 mod media;
 mod nv12_encoder;
 mod present;
+mod software_encoder;
 mod target;
 mod upload;
 mod video_encoder;
