@@ -4,7 +4,9 @@ mod input;
 mod media;
 mod present;
 mod target;
+mod video_encoder;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +24,7 @@ use windows::Win32::UI::HiDpi::{
 use adapter::{GameAdapter, GenericAdapter};
 use events::{Event, Events};
 use input::Input;
-use media::Video;
+use media::{MediaTracks, Video};
 use present::PresentTrace;
 use target::Target;
 
@@ -150,33 +152,29 @@ pub fn run() -> Result<()> {
     let (events, writer) = Events::start(&session.join("events_000.mcap"), clock)?;
     let video_path = session.join("video.mp4");
     let audio_path = session.join("audio.wav");
-    let video = match Video::start(
-        target.window,
-        video_path.clone(),
-        events.clone(),
-        clock,
-        h264,
-    ) {
-        Ok(video) => video,
-        Err(error) => {
-            drop(events);
-            let _ = writer.join();
-            return Err(error);
-        }
-    };
-    let audio = media::start_audio(audio_path.clone(), events.clone(), clock, stop.clone());
-    let (audio_setup, audio) = match audio {
-        Ok(audio) => audio,
-        Err(error) => {
-            let callback = video.callback();
-            let _ = video.stop();
-            let _ = callback.lock().finish();
-            drop(callback);
-            drop(events);
-            let _ = writer.join();
-            return Err(error.context("Starting WASAPI loopback"));
-        }
-    };
+    let mut errors = BTreeMap::new();
+    let video = report(
+        Video::start(
+            target.window,
+            video_path.clone(),
+            events.clone(),
+            clock,
+            h264,
+        ),
+        "video",
+        &mut errors,
+    );
+    let video_callback = video.as_ref().map(|video| video.callback());
+    let audio = report(
+        media::start_audio(audio_path.clone(), events.clone(), clock, stop.clone())
+            .context("Starting WASAPI loopback"),
+        "audio",
+        &mut errors,
+    )
+    .map(|(audio_setup, worker)| {
+        setup["audio"] = audio_setup;
+        worker
+    });
     let present = match PresentTrace::start(target.pid, events.clone()) {
         Ok(trace) => Some(trace),
         Err(error) => {
@@ -184,72 +182,170 @@ pub fn run() -> Result<()> {
             None
         }
     };
-    setup["audio"] = audio_setup;
     setup["present_trace"] = json!(present.is_some());
-    let setup_result = write_json(&session.join("setup.json"), &setup);
-    println!(
-        "Recording {}. Press Ctrl+C to stop.\n{}",
-        target.title,
-        session.display()
-    );
+    let setup_written = report(
+        write_json(&session.join("setup.json"), &setup),
+        "setup",
+        &mut errors,
+    )
+    .is_some();
+    if video.is_some() || audio.is_some() {
+        println!(
+            "Recording {}. Press Ctrl+C to stop.\n{}",
+            target.title,
+            session.display()
+        );
+    }
+    let mut audio_stop_reported = false;
     let focused_ticks = input.run(&target, &events, || {
         let now = Clock::now();
         if let Some(data) = adapter.poll(now) {
             events.send(now, Event::Game { data });
         }
-        setup_result.is_err()
+        let audio_stopped = audio.as_ref().is_none_or(|audio| audio.is_finished());
+        if audio.is_some() && audio_stopped && video.is_some() && !audio_stop_reported {
+            eprintln!("Audio capture ended. Video capture continues.");
+            audio_stop_reported = true;
+        }
+        let video_stopped = video.as_ref().is_some_and(|video| video.is_finished())
+            || video_callback
+                .as_ref()
+                .and_then(|callback| callback.try_lock())
+                .is_some_and(|video| video.encoder_finished());
+        !setup_written
             || stop.load(Ordering::Relaxed)
-            || video.is_finished()
-            || audio.is_finished()
             || writer.is_finished()
+            || video_stopped
+            || (video.is_none() && audio_stopped)
     });
     let end_qpc = Clock::now();
     stop.store(true, Ordering::Relaxed);
     drop(input);
 
-    let callback = video.callback();
-    let captured = video.stop();
-    let video = callback.lock().finish();
-    drop(callback);
-    let audio = audio.join();
+    let video = video.zip(video_callback).map(|(video, callback)| {
+        let capture = if video.is_finished() {
+            video.wait()
+        } else {
+            video.stop()
+        };
+        report(
+            capture.context("Stopping Windows Graphics Capture"),
+            "video",
+            &mut errors,
+        );
+        callback.lock().finish()
+    });
+    let audio = audio.and_then(|audio| {
+        report(
+            audio
+                .join()
+                .map_err(|_| anyhow!("WASAPI thread panicked"))
+                .and_then(|result| result),
+            "audio",
+            &mut errors,
+        )
+    });
     let etw = present.map(PresentTrace::finish).transpose();
     drop(events);
-    let drops = writer.join();
-
-    setup_result?;
-    captured.context("Capture stopped with an error")?;
-    let audio = audio.map_err(|_| anyhow!("WASAPI thread panicked"))??;
-    let (video_qpc, video_frames, resized) = video?;
-    let queue_overflows = drops.map_err(|_| anyhow!("MCAP writer panicked"))??;
+    let queue_overflows = report(
+        writer
+            .join()
+            .map_err(|_| anyhow!("MCAP writer panicked"))
+            .and_then(|result| result),
+        "events",
+        &mut errors,
+    );
     let etw_events_lost = etw.unwrap_or_else(|error| {
         eprintln!("ETW shut down with an error: {error:#}");
         None
     });
-    let audio_qpc = audio.first_qpc.filter(|_| audio.frames > 0);
-    let media_start = media::mux(&session, clock, video_qpc, audio_qpc)?;
-    write_json(
-        &session.join("meta.json"),
-        &json!({
-            "exe": target.path, "window_title": target.title, "adapter": adapter.id(),
-            "game_summary": adapter.summarize(), "note": note,
-            "start_qpc": clock.start_qpc, "end_qpc": end_qpc, "end_unix_ns": clock.unix_ns(end_qpc),
-            "focused_qpc_ticks": focused_ticks, "media_start_qpc": media_start,
-            "video_start_qpc": video_qpc, "audio_start_qpc": audio_qpc,
-            "video_frames": video_frames, "audio_samples_per_channel": audio.frames,
-            "queue_overflows": queue_overflows, "etw_events_lost": etw_events_lost,
-            "window_resized": resized,
-        }),
-    )?;
-    for file in [video_path, audio_path] {
-        if let Err(error) = fs::remove_file(&file) {
+
+    let mut tracks = MediaTracks {
+        video_qpc: None,
+        audio_qpc: None,
+    };
+    let (video_start, video_frames, video_dropped, resized) =
+        video.map_or((None, 0, 0, false), |video| {
+            if report(video.finalized, "video", &mut errors).is_some() {
+                tracks.video_qpc = video.first_qpc.filter(|_| video.frames > 0);
+            }
+            (video.first_qpc, video.frames, video.dropped, video.resized)
+        });
+    let (audio_start, audio_frames) = audio.map_or((None, 0), |audio| {
+        report(audio.captured, "audio", &mut errors);
+        if report(audio.finalized, "audio", &mut errors).is_some() {
+            tracks.audio_qpc = audio.first_qpc.filter(|_| audio.frames > 0);
+        }
+        (audio.first_qpc, audio.frames)
+    });
+    let mut meta = json!({
+        "exe": target.path, "window_title": target.title, "adapter": adapter.id(),
+        "game_summary": adapter.summarize(), "note": note,
+        "start_qpc": clock.start_qpc, "end_qpc": end_qpc, "end_unix_ns": clock.unix_ns(end_qpc),
+        "focused_qpc_ticks": focused_ticks, "media_start_qpc": tracks.start(),
+        "video_start_qpc": video_start, "audio_start_qpc": audio_start,
+        "video_frames": video_frames, "audio_samples_per_channel": audio_frames,
+        "video_frames_dropped": video_dropped, "queue_overflows": queue_overflows,
+        "etw_events_lost": etw_events_lost, "window_resized": resized,
+        "stream_errors": errors, "mux_status": "pending",
+        "mux_tracks": {"video": tracks.video_qpc.is_some(), "audio": tracks.audio_qpc.is_some()},
+    });
+    let meta_path = session.join("meta.json");
+    if tracks.start().is_none() {
+        meta["mux_status"] = json!("no_media");
+        write_json(&meta_path, &meta)?;
+        return Err(anyhow!(
+            "No media could be finalized. See {}",
+            meta_path.display()
+        ));
+    }
+    write_json(&meta_path, &meta)?;
+    if let Err(error) = media::mux(&session, clock, tracks) {
+        meta["mux_status"] = json!("failed");
+        meta["mux_error"] = json!(format!("{error:#}"));
+        write_json(&meta_path, &meta)?;
+        return Err(error);
+    }
+    meta["mux_status"] = json!("complete");
+    write_json(&meta_path, &meta)?;
+    for (file, muxed) in [
+        (video_path, tracks.video_qpc.is_some()),
+        (audio_path, tracks.audio_qpc.is_some()),
+    ] {
+        if muxed && let Err(error) = fs::remove_file(&file) {
             eprintln!("Could not remove {}: {error}", file.display());
         }
     }
     println!("Saved {}", session.display());
+    ensure!(
+        errors.is_empty(),
+        "Recording was incomplete. See {}",
+        meta_path.display()
+    );
     Ok(())
 }
 
+fn report<T>(
+    result: Result<T>,
+    stream: &'static str,
+    errors: &mut BTreeMap<&'static str, Vec<String>>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!("{stream}: {error:#}");
+            errors.entry(stream).or_default().push(format!("{error:#}"));
+            None
+        }
+    }
+}
+
 fn write_json(path: &Path, value: &Value) -> Result<()> {
-    serde_json::to_writer_pretty(File::create(path)?, value)?;
+    let temp = path.with_extension("json.tmp");
+    let file = File::create(&temp)?;
+    serde_json::to_writer_pretty(&file, value)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, path)?;
     Ok(())
 }

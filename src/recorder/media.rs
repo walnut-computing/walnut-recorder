@@ -13,12 +13,9 @@ use serde_json::{Value, json};
 use wasapi::{
     BufferFlags, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
 };
+use windows::Foundation::TimeSpan;
 use windows_capture::capture::{
     CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler,
-};
-use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
-    VideoSettingsSubType,
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -26,16 +23,19 @@ use windows_capture::settings::*;
 use windows_capture::window::Window;
 
 use super::events::{Event, Events};
+use super::video_encoder::Encoder;
 use super::{Clock, ComApartment};
+use crate::audio_timeline::align_packet;
 
 pub struct Video {
     path: PathBuf,
-    events: Events,
+    events: Option<Events>,
     clock: Clock,
-    codec: VideoSettingsSubType,
-    encoder: Option<VideoEncoder>,
-    first_hns: i64,
+    h264: bool,
+    encoder: Option<Encoder>,
+    first_hns: Option<i64>,
     frames: u64,
+    dropped: u64,
     size: (u32, u32),
     resized: bool,
 }
@@ -48,19 +48,15 @@ impl Video {
         clock: Clock,
         h264: bool,
     ) -> Result<CaptureControl<Self, anyhow::Error>> {
-        let codec = if h264 {
-            VideoSettingsSubType::H264
-        } else {
-            VideoSettingsSubType::HEVC
-        };
         let capture = Self {
             path,
-            events,
+            events: Some(events),
             clock,
-            codec,
+            h264,
             encoder: None,
-            first_hns: 0,
+            first_hns: None,
             frames: 0,
+            dropped: 0,
             size: (0, 0),
             resized: false,
         };
@@ -77,18 +73,33 @@ impl Video {
         Self::start_free_threaded(settings).context("Starting Windows Graphics Capture")
     }
 
-    pub fn finish(&mut self) -> Result<(u64, u64, bool)> {
-        self.encoder
-            .take()
-            .context("No video frames were captured")?
-            .finish()
-            .context("Finalizing Windows Media Foundation video")?;
-        Ok((
-            self.clock.hns_to_qpc(self.first_hns as u64),
-            self.frames,
-            self.resized,
-        ))
+    pub fn encoder_finished(&self) -> bool {
+        self.encoder.as_ref().is_some_and(Encoder::is_finished)
     }
+
+    pub fn finish(&mut self) -> VideoResult {
+        self.events.take();
+        let finalized = self
+            .encoder
+            .take()
+            .context("No video frames were captured")
+            .and_then(Encoder::finish);
+        VideoResult {
+            first_qpc: self.first_hns.map(|hns| self.clock.hns_to_qpc(hns as u64)),
+            frames: self.frames,
+            dropped: self.dropped,
+            resized: self.resized,
+            finalized,
+        }
+    }
+}
+
+pub struct VideoResult {
+    pub first_qpc: Option<u64>,
+    pub frames: u64,
+    pub dropped: u64,
+    pub resized: bool,
+    pub finalized: Result<()>,
 }
 
 impl GraphicsCaptureApiHandler for Video {
@@ -104,6 +115,9 @@ impl GraphicsCaptureApiHandler for Video {
         frame: &mut Frame<'_>,
         control: InternalCaptureControl,
     ) -> Result<()> {
+        let Some(events) = &self.events else {
+            return Ok(());
+        };
         let hns = frame.timestamp()?.Duration;
         let capture_qpc = self.clock.hns_to_qpc(hns as u64);
         if capture_qpc < self.clock.start_qpc {
@@ -112,32 +126,30 @@ impl GraphicsCaptureApiHandler for Video {
         let size = (frame.width(), frame.height());
         if self.encoder.is_none() {
             self.size = size;
-            self.first_hns = hns;
-            self.encoder = Some(
-                VideoEncoder::new(
-                    VideoSettingsBuilder::new(size.0, size.1)
-                        .sub_type(self.codec)
-                        .frame_rate(120)
-                        .bitrate(40_000_000),
-                    AudioSettingsBuilder::new().disabled(true),
-                    ContainerSettingsBuilder::new(),
-                    &self.path,
-                )
-                .context("Opening the video encoder. Try --h264 if HEVC is unavailable")?,
-            );
+            self.encoder = Some(Encoder::start(frame, self.path.clone(), self.h264)?);
         }
         if size != self.size {
             self.resized = true;
             control.stop();
             return Ok(());
         }
-        self.encoder.as_mut().unwrap().send_frame(frame)?;
-        self.events.send(
+        let pts = hns.saturating_sub(self.first_hns.unwrap_or(hns));
+        if !self
+            .encoder
+            .as_ref()
+            .unwrap()
+            .enqueue(frame, TimeSpan { Duration: pts })?
+        {
+            self.dropped += 1;
+            return Ok(());
+        }
+        self.first_hns.get_or_insert(hns);
+        events.send(
             capture_qpc,
             Event::Video {
                 frame_idx: self.frames,
                 capture_qpc,
-                pts_100ns: hns.saturating_sub(self.first_hns) as u64,
+                pts_100ns: pts as u64,
                 width: size.0,
                 height: size.1,
             },
@@ -150,6 +162,8 @@ impl GraphicsCaptureApiHandler for Video {
 pub struct AudioResult {
     pub first_qpc: Option<u64>,
     pub frames: u64,
+    pub captured: Result<()>,
+    pub finalized: Result<()>,
 }
 
 pub fn start_audio(
@@ -209,64 +223,72 @@ fn capture_audio(
     }))?;
 
     let mut first = None;
-    while !stop.load(Ordering::Relaxed) {
-        match wake.wait_for_event(50) {
-            Ok(()) | Err(WasapiError::EventTimeout) => {}
-            Err(error) => return Err(error.into()),
-        }
-        while reader.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Relaxed) {
-            let (mut samples, info) = reader.read_from_device(&mut buffer)?;
-            if samples == 0 {
-                break;
+    let captured = (|| -> Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            match wake.wait_for_event(50) {
+                Ok(()) | Err(WasapiError::EventTimeout) => {}
+                Err(error) => return Err(error.into()),
             }
-            let received = Clock::now();
-            let BufferFlags {
-                silent,
-                data_discontinuity,
-                timestamp_error,
-            } = info.flags;
-            let qpc =
-                (!timestamp_error && info.timestamp > 0).then(|| clock.hns_to_qpc(info.timestamp));
-            if qpc.is_some_and(|qpc| qpc < clock.start_qpc) {
-                continue;
-            }
-            events.send(
-                qpc.unwrap_or(received),
-                Event::Audio {
-                    first_sample_qpc: qpc,
-                    samples,
-                    device_position: info.index,
+            while reader.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Relaxed) {
+                let (samples, info) = reader.read_from_device(&mut buffer)?;
+                if samples == 0 {
+                    break;
+                }
+                let received = Clock::now();
+                let BufferFlags {
                     silent,
-                    discontinuity: data_discontinuity,
-                    timestamp_error: qpc.is_none(),
-                },
-            );
-            let Some(start) = first.or(qpc) else { continue };
-            first = Some(start);
-            let mut skip = 0;
-            if let Some(qpc) = qpc.filter(|_| data_discontinuity) {
-                let expected = ((u128::from(qpc.saturating_sub(start)) * u128::from(sample_rate)
-                    + u128::from(clock.hz / 2))
-                    / u128::from(clock.hz)) as u64;
-                wav.pad(expected.saturating_sub(wav.frames))?;
-                skip = wav.frames.saturating_sub(expected).min(u64::from(samples)) as u32;
+                    data_discontinuity,
+                    timestamp_error,
+                } = info.flags;
+                let qpc = (!timestamp_error && info.timestamp > 0)
+                    .then(|| clock.hns_to_qpc(info.timestamp))
+                    .filter(|&qpc| qpc <= received.saturating_add(clock.hz / 100));
+                if qpc.is_some_and(|qpc| qpc < clock.start_qpc) {
+                    continue;
+                }
+                first = first.or(qpc);
+                let mut output_sample_offset = None;
+                let mut skipped_samples = samples;
+                if let Some(start) = first {
+                    let (pad, skip) = qpc.map_or((0, 0), |qpc| {
+                        align_packet(qpc, start, clock.hz, sample_rate, wav.frames, samples)
+                    });
+                    wav.pad(pad)?;
+                    skipped_samples = skip;
+                    if samples > skip {
+                        let data = &mut buffer[skip as usize * stride..samples as usize * stride];
+                        if silent {
+                            data.fill(wav.silence);
+                        }
+                        wav.file.write_all(data)?;
+                        output_sample_offset = Some(wav.frames);
+                        wav.frames += u64::from(samples - skip);
+                    }
+                }
+                events.send(
+                    qpc.unwrap_or(received),
+                    Event::Audio {
+                        first_sample_qpc: qpc,
+                        samples,
+                        output_sample_offset,
+                        skipped_samples,
+                        device_position: info.index,
+                        silent,
+                        discontinuity: data_discontinuity,
+                        timestamp_error: qpc.is_none(),
+                    },
+                );
             }
-            let data = &mut buffer[skip as usize * stride..samples as usize * stride];
-            samples -= skip;
-            if silent {
-                data.fill(wav.silence);
-            }
-            wav.file.write_all(data)?;
-            wav.frames += u64::from(samples);
         }
-    }
+        Ok(())
+    })();
+    let stopped = client.stop_stream().context("Stopping WASAPI loopback");
     let result = AudioResult {
         first_qpc: first,
         frames: wav.frames,
+        captured: captured.and(stopped),
+        finalized: wav.finish().context("Finalizing loopback WAV"),
     };
-    let stop_result = client.stop_stream();
-    wav.finish()?;
-    stop_result?;
     Ok(result)
 }
 
@@ -314,6 +336,9 @@ impl Wav {
     }
 
     fn pad(&mut self, frames: u64) -> Result<()> {
+        if frames == 0 {
+            return Ok(());
+        }
         let bytes = frames * u64::from(self.stride);
         let mut silence = std::io::repeat(self.silence).take(bytes);
         std::io::copy(&mut silence, &mut self.file)?;
@@ -323,6 +348,7 @@ impl Wav {
 
     fn finish(mut self) -> Result<()> {
         let bytes = self.frames * u64::from(self.stride);
+        self.file.seek(SeekFrom::Start(104 + bytes))?;
         if !bytes.is_multiple_of(2) {
             self.file.write_all(&[0])?;
         }
@@ -332,6 +358,7 @@ impl Wav {
         self.file.write_all(&bytes.to_le_bytes())?;
         self.file.write_all(&self.frames.to_le_bytes())?;
         self.file.flush()?;
+        self.file.get_ref().set_len(104 + bytes + bytes % 2)?;
         Ok(())
     }
 }
@@ -346,45 +373,46 @@ pub fn check_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-pub fn mux(session: &Path, clock: Clock, video_qpc: u64, audio_qpc: Option<u64>) -> Result<u64> {
-    let start = video_qpc.min(audio_qpc.unwrap_or(video_qpc));
+#[derive(Clone, Copy)]
+pub struct MediaTracks {
+    pub video_qpc: Option<u64>,
+    pub audio_qpc: Option<u64>,
+}
+
+impl MediaTracks {
+    pub fn start(self) -> Option<u64> {
+        self.video_qpc.into_iter().chain(self.audio_qpc).min()
+    }
+}
+
+pub fn mux(session: &Path, clock: Clock, tracks: MediaTracks) -> Result<()> {
+    let start = tracks
+        .start()
+        .context("No finalized media streams to combine")?;
     let offset = |qpc| format!("{:.6}", (qpc - start) as f64 / clock.hz as f64);
     let mut command = ffmpeg();
-    command.current_dir(session).args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-n",
-        "-itsoffset",
-        &offset(video_qpc),
-        "-i",
-        "video.mp4",
-    ]);
-    if let Some(qpc) = audio_qpc {
-        command.args([
-            "-itsoffset",
-            &offset(qpc),
-            "-i",
-            "audio.wav",
-            "-map",
-            "1:a:0",
-            "-c:a",
-            "flac",
-            "-sample_fmt",
-            "s32",
-        ]);
+    command
+        .current_dir(session)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n"]);
+    if let Some(qpc) = tracks.video_qpc {
+        command.args(["-itsoffset", &offset(qpc), "-i", "video.mp4"]);
+    }
+    if let Some(qpc) = tracks.audio_qpc {
+        command.args(["-itsoffset", &offset(qpc), "-i", "audio.wav"]);
+    }
+    if tracks.video_qpc.is_some() {
+        command.args(["-map", "0:v:0", "-c:v", "copy"]);
+    }
+    if tracks.audio_qpc.is_some() {
+        let map = if tracks.video_qpc.is_some() {
+            "1:a:0"
+        } else {
+            "0:a:0"
+        };
+        command.args(["-map", map, "-c:a", "flac", "-sample_fmt", "s32"]);
     }
     let status = command
-        .args([
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
-            "-f",
-            "matroska",
-            "recording_000.partial.mkv",
-        ])
+        .args(["-f", "matroska", "recording_000.partial.mkv"])
         .status()
         .context("Running FFmpeg")?;
     ensure!(
@@ -396,7 +424,7 @@ pub fn mux(session: &Path, clock: Clock, video_qpc: u64, audio_qpc: Option<u64>)
         session.join("recording_000.partial.mkv"),
         session.join("recording_000.mkv"),
     )?;
-    Ok(start)
+    Ok(())
 }
 
 fn ffmpeg() -> Command {

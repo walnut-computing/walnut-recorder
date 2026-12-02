@@ -41,7 +41,17 @@ def verify(session):
     setup = load_json(session / "setup.json")
     meta = load_json(session / "meta.json")
     frequency = setup["clock"]["qpc_frequency"]
-    errors = []
+    errors = [
+        f"{stream}: {error}" for stream, stream_errors in meta.get("stream_errors", {}).items()
+        for error in stream_errors
+    ]
+    mux_status = meta.get("mux_status", "complete")
+    if mux_status != "complete":
+        errors.append(f"MKV finalization status {mux_status}")
+        if meta.get("mux_error"):
+            errors.append(meta["mux_error"])
+        return errors
+    tracks = meta.get("mux_tracks", {"video": True, "audio": meta["audio_start_qpc"] is not None})
     counts = Counter()
     last_qpc = {}
     first_qpc = {}
@@ -50,6 +60,10 @@ def verify(session):
     bad_frame_indices = 0
     audio_discontinuities = 0
     audio_timestamp_errors = 0
+    audio_source_end = None
+    audio_offset_error = 0.0
+    audio_start = meta["audio_start_qpc"]
+    sample_rate = setup.get("audio", {}).get("sample_rate")
     overflows = None
 
     with (session / "events_000.mcap").open("rb") as file:
@@ -64,6 +78,19 @@ def verify(session):
                 audio_timestamp_errors += event["timestamp_error"]
                 if event["first_sample_qpc"] is None:
                     continue
+                if tracks["audio"] and audio_start is not None and sample_rate:
+                    source_start = (event["first_sample_qpc"] - audio_start) / frequency
+                    source_end = source_start + event["samples"] / sample_rate
+                    audio_source_end = max(audio_source_end, source_end) if audio_source_end is not None else source_end
+                    output = event.get("output_sample_offset")
+                    if output is not None:
+                        expected = source_start + event["skipped_samples"] / sample_rate
+                        audio_offset_error = max(audio_offset_error, abs(output / sample_rate - expected))
+            if topic == "/game/present":
+                # ETW may deliver records out of timestamp order. Only the span is needed for rate.
+                first_qpc[topic] = min(first_qpc.get(topic, ticks), ticks)
+                last_qpc[topic] = max(last_qpc.get(topic, ticks), ticks)
+                continue
             first_qpc.setdefault(topic, ticks)
             if ticks < last_qpc.get(topic, ticks):
                 backwards[topic] += 1
@@ -85,36 +112,37 @@ def verify(session):
         errors.append(f"Invalid WASAPI timestamps {audio_timestamp_errors}")
 
     streams, packets = read_media(session / "recording_000.mkv")
-    video = streams.get("video", {})
-    video_packets = sorted(packets.get(video.get("index"), []))
-    if not captured or bad_frame_indices or len(captured) != meta["video_frames"]:
-        errors.append("Video frame table is empty or has missing indices")
-    if len(video_packets) != len(captured):
-        errors.append(f"Video packets {len(video_packets)} differ from frame events {len(captured)}")
-    if video.get("codec_name") != setup["video"]["codec"]:
-        errors.append("Unexpected video codec")
-    if any((width, height) != (video.get("width"), video.get("height")) for _, width, height in captured):
-        errors.append("Video dimensions differ from the capture frame table")
-
     origin = meta["media_start_qpc"]
-    if video_packets and captured:
-        video_error = max(
-            abs(pts - (ticks - origin) / frequency)
-            for (pts, _), (ticks, _, _) in zip(video_packets, captured)
-        )
-        print(f"Maximum video PTS difference {video_error * 1000:.2f} ms")
-        if video_error > 0.002:
-            errors.append("Video PTS differs from capture time by more than 2 ms")
+    video = streams.get("video")
+    if (video is not None) != tracks["video"]:
+        errors.append("Video track and metadata disagree")
+    elif video is not None:
+        video_packets = sorted(packets.get(video["index"], []))
+        if not captured or bad_frame_indices or len(captured) != meta["video_frames"]:
+            errors.append("Video frame table is empty or has missing indices")
+        if len(video_packets) != len(captured):
+            errors.append(f"Video packets {len(video_packets)} differ from frame events {len(captured)}")
+        if video["codec_name"] != setup["video"]["codec"]:
+            errors.append("Unexpected video codec")
+        if any((width, height) != (video["width"], video["height"]) for _, width, height in captured):
+            errors.append("Video dimensions differ from the capture frame table")
+        if video_packets and captured:
+            video_error = max(
+                abs(pts - (ticks - origin) / frequency)
+                for (pts, _), (ticks, _, _) in zip(video_packets, captured)
+            )
+            print(f"Maximum video PTS difference {video_error * 1000:.2f} ms")
+            if video_error > 0.002:
+                errors.append("Video PTS differs from capture time by more than 2 ms")
 
     audio = streams.get("audio")
-    audio_start = meta["audio_start_qpc"]
-    if audio is None or audio_start is None:
-        if (audio is None) != (audio_start is None):
-            errors.append("Audio track and metadata disagree")
-        else:
-            print("No timestamped loopback audio packets")
+    if (audio is not None) != tracks["audio"]:
+        errors.append("Audio track and metadata disagree")
+    elif audio is None:
+        print("No loopback audio track")
+    elif audio_start is None or not sample_rate:
+        errors.append("Audio track has no clock or sample-rate metadata")
     else:
-        sample_rate = setup["audio"]["sample_rate"]
         if (audio["codec_name"] != "flac" or audio["channels"] != setup["audio"]["channels"]
                 or int(audio["sample_rate"]) != sample_rate):
             errors.append("FLAC codec, channel count or sample rate differs from setup")
@@ -130,6 +158,12 @@ def verify(session):
             print(f"Maximum audio boundary difference {audio_error * 1000:.2f} ms")
             if audio_error > 0.010:
                 errors.append("Audio track boundaries differ from metadata by more than 10 ms")
+            if audio_source_end is None:
+                errors.append("No timestamped WASAPI blocks for audio track")
+            elif abs(start + audio_source_end - actual_end) > 0.010:
+                errors.append("Audio track end differs from WASAPI packet timestamps by more than 10 ms")
+            if audio_offset_error > 0.010:
+                errors.append("Written audio blocks differ from WASAPI timestamps by more than 10 ms")
 
     for topic, name in [("/video/frame", "Capture"), ("/game/present", "Present calls")]:
         if counts[topic] > 1 and (span := last_qpc[topic] - first_qpc[topic]) > 0:
@@ -141,6 +175,8 @@ def verify(session):
         print("No DXGI/D3D9 Present events")
     if audio_discontinuities:
         errors.append(f"WASAPI discontinuities {audio_discontinuities}")
+    if dropped := meta.get("video_frames_dropped", 0):
+        print(f"Video frames dropped because encoder slots were full {dropped}")
     print(f"Video frames {len(captured)}, audio blocks {counts['/audio/block']}")
     print(f"Input events {sum(count for topic, count in counts.items() if topic.startswith('/input/'))}")
     return errors

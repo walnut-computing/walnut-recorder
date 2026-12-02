@@ -53,6 +53,8 @@ pub enum Event {
     Audio {
         first_sample_qpc: Option<u64>,
         samples: u32,
+        output_sample_offset: Option<u64>,
+        skipped_samples: u32,
         device_position: u64,
         silent: bool,
         discontinuity: bool,

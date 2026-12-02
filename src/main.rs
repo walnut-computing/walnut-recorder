@@ -1,3 +1,7 @@
+#[cfg(any(windows, test))]
+#[path = "recorder/audio_timeline.rs"]
+mod audio_timeline;
+
 #[cfg(windows)]
 mod recorder;
 
