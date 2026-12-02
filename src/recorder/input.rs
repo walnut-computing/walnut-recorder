@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::Clock;
-use super::events::{Event, Events};
+use super::events::{Event, Events, SessionEnd};
 use super::target::Target;
 
 pub struct Input(HWND);
@@ -42,17 +42,42 @@ impl Input {
         Ok(window)
     }
 
-    pub fn run(&self, target: &Target, events: &Events, mut done: impl FnMut() -> bool) -> u64 {
+    pub fn run(
+        input: Option<(&Self, &Target)>,
+        events: &Events,
+        end: &SessionEnd,
+        clock: Clock,
+        mut done: impl FnMut() -> bool,
+    ) -> u64 {
+        let target = input.map(|(_, target)| target);
         let mut focused = None;
         let mut focus_start = Clock::now();
         let mut focus_tick = unsafe { GetTickCount() };
         let mut focused_ticks = 0;
         let mut msg = MSG::default();
-        while !done() && target.is_open() {
+        let control_interval = clock.hz.div_ceil(100);
+        let mut next_control_poll = 0;
+        loop {
             let pending = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
             let now = Clock::now();
-            let active = target.focused();
-            if focused != Some(active) {
+            // Check worker and target health at the idle polling cadence even
+            // when a high-rate mouse keeps the input queue busy.
+            let finished = if now >= next_control_poll {
+                next_control_poll = now + control_interval;
+                done() || target.is_some_and(|target| !target.is_open())
+            } else {
+                false
+            };
+            if finished || !events.includes(now) {
+                if pending {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                break;
+            }
+            let active = target.is_some_and(Target::focused);
+            if let Some(target) = target
+                && focused != Some(active)
+            {
                 if focused == Some(true) {
                     focused_ticks += now - focus_start;
                 }
@@ -69,23 +94,28 @@ impl Input {
             }
             if pending {
                 // Drop queued messages older than (or indistinguishable from) focus acquisition.
-                if msg.hwnd == self.0
+                if active
                     && msg.message == WM_INPUT
-                    && active
+                    && input.is_some_and(|(input, _)| msg.hwnd == input.0)
                     && (msg.time.wrapping_sub(focus_tick) as i32) > 0
                 {
                     read_packet(events, now, HRAWINPUT(msg.lParam.0 as _));
                 }
                 unsafe { DispatchMessageW(&msg) };
             } else {
-                unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                let wait_ms = ((next_control_poll - now) * 1_000).div_ceil(clock.hz) as u32;
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                };
             }
         }
-        if focused == Some(true) {
-            let now = Clock::now();
-            focused_ticks += now - focus_start;
+        let end_qpc = end.stop();
+        if let Some(target) = target
+            && focused == Some(true)
+        {
+            focused_ticks += end_qpc - focus_start;
             events.send(
-                now,
+                end_qpc,
                 Event::Focus {
                     focused: false,
                     rect: target.rect(),

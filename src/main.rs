@@ -2,6 +2,9 @@
 #[path = "recorder/audio_timeline.rs"]
 mod audio_timeline;
 
+#[cfg(any(windows, test))]
+mod game_adapters;
+
 #[cfg(windows)]
 mod recorder;
 

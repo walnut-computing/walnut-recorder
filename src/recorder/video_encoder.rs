@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -30,120 +30,108 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-use windows::core::{AgileReference, HSTRING, IInspectable, Interface};
+use windows::core::{HSTRING, Interface};
 use windows_capture::frame::Frame;
 
-const FRAME_SLOTS: usize = 8;
-
-struct Slot {
-    texture: ID3D11Texture2D,
-    surface: AgileReference<IDirect3DSurface>,
-    busy: Arc<AtomicBool>,
-}
+const FRAME_QUEUE_CAPACITY: usize = 8;
+const NOMINAL_FRAME_RATE: u32 = 120;
 
 pub struct Encoder {
-    slots: Vec<Slot>,
+    texture_desc: Option<D3D11_TEXTURE2D_DESC>,
     samples: SyncSender<MediaStreamSample>,
+    queued_frames: Arc<AtomicUsize>,
     worker: JoinHandle<Result<()>>,
 }
 
 impl Encoder {
-    pub fn start(frame: &Frame<'_>, path: PathBuf, h264: bool) -> Result<Self> {
-        let multithread: ID3D11Multithread = frame.device_context().cast()?;
-        let _ = unsafe { multithread.SetMultithreadProtected(true) };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { frame.as_raw_texture().GetDesc(&mut desc) };
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-        desc.CPUAccessFlags = 0;
-        desc.MiscFlags = 0;
-        let mut slots = Vec::with_capacity(FRAME_SLOTS);
-        for _ in 0..FRAME_SLOTS {
-            let mut texture = None;
-            unsafe {
-                frame
-                    .device()
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?
-            };
-            let texture: ID3D11Texture2D = texture.context("Allocating an encoder texture")?;
-            let dxgi: IDXGISurface = texture.cast()?;
-            let surface = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi)? }.cast()?;
-            slots.push(Slot {
-                texture,
-                surface: AgileReference::new(&surface)?,
-                busy: Arc::new(AtomicBool::new(false)),
-            });
-        }
-
-        let (samples, rx) = mpsc::sync_channel(FRAME_SLOTS);
+    pub fn start(size: (u32, u32), path: PathBuf, h264: bool) -> Result<Self> {
+        let (samples, rx) = mpsc::sync_channel(FRAME_QUEUE_CAPACITY);
+        let (ready, prepared) = mpsc::sync_channel(1);
+        let queued_frames = Arc::new(AtomicUsize::new(0));
+        let worker_queue = queued_frames.clone();
         let worker = thread::Builder::new()
             .name("video-encoder".into())
             .spawn(move || {
                 unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-                let result = transcode(path, desc.Width, desc.Height, h264, rx).context(
+                let result = transcode(path, size, h264, rx, ready.clone(), worker_queue).context(
                     "Encoding video with Media Foundation. Try --h264 if HEVC is unavailable",
                 );
                 unsafe { RoUninitialize() };
+                let _ = ready.try_send(false);
                 result
             })?;
-        Ok(Self {
-            slots,
+        let encoder = Self {
+            texture_desc: None,
             samples,
+            queued_frames,
             worker,
-        })
+        };
+        match prepared.recv_timeout(Duration::from_secs(10)) {
+            Ok(true) => Ok(encoder),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                encoder.finish()?;
+                Err(anyhow!("Media Foundation stopped before requesting video frames"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                Err(anyhow!("Media Foundation did not request video frames during startup"))
+            }
+        }
     }
 
     pub fn is_finished(&self) -> bool {
         self.worker.is_finished()
     }
 
-    pub fn enqueue(&self, frame: &Frame<'_>, timestamp: TimeSpan) -> Result<bool> {
+    pub fn enqueue(&mut self, frame: &Frame<'_>, timestamp: TimeSpan) -> Result<bool> {
         ensure!(
             !self.is_finished(),
             "The video encoder stopped receiving frames"
         );
-        let Some(slot) = self
-            .slots
-            .iter()
-            .find(|slot| !slot.busy.load(Ordering::Acquire))
-        else {
+        // The capture callback is the only sender, so the queue can only
+        // shrink while it prepares a sample.
+        if self.queued_frames.load(Ordering::Relaxed) >= FRAME_QUEUE_CAPACITY {
             return Ok(false);
-        };
-        // The capture callback is serialized. Only Processed can free a submitted slot.
-        slot.busy.store(true, Ordering::Relaxed);
-        let result = (|| {
-            let sample = MediaStreamSample::CreateFromDirect3D11Surface(
-                &slot.surface.resolve()?,
-                timestamp,
-            )?;
-            let busy = slot.busy.clone();
-            let released = AtomicBool::new(false);
-            sample.Processed(&TypedEventHandler::<MediaStreamSample, IInspectable>::new(
-                move |_, _| {
-                    if !released.swap(true, Ordering::Relaxed) {
-                        busy.store(false, Ordering::Release);
-                    }
-                    Ok(())
-                },
-            ))?;
-            // Queue the GPU copy while the original WGC frame is still checked out of its pool.
-            unsafe {
-                frame
-                    .device_context()
-                    .CopyResource(&slot.texture, frame.as_raw_texture())
-            };
-            match self.samples.try_send(sample) {
-                Ok(()) => Ok(true),
-                Err(TrySendError::Full(_)) => Ok(false),
-                Err(TrySendError::Disconnected(_)) => {
-                    Err(anyhow!("The video encoder disconnected"))
-                }
-            }
-        })();
-        if !matches!(result, Ok(true)) {
-            slot.busy.store(false, Ordering::Release);
         }
-        result
+        if self.texture_desc.is_none() {
+            let multithread: ID3D11Multithread = frame.device_context().cast()?;
+            let _ = unsafe { multithread.SetMultithreadProtected(true) };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { frame.as_raw_texture().GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            self.texture_desc = Some(desc);
+        }
+        // Each sample retains its own surface for as long as the media pipeline needs it.
+        // MediaTranscoder does not reliably deliver MediaStreamSample::Processed for reuse.
+        let mut texture = None;
+        unsafe {
+            frame
+                .device()
+                .CreateTexture2D(self.texture_desc.as_ref().unwrap(), None, Some(&mut texture))?
+        };
+        let texture: ID3D11Texture2D = texture.context("Allocating an encoder texture")?;
+        let dxgi: IDXGISurface = texture.cast()?;
+        let surface: IDirect3DSurface =
+            unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi)? }.cast()?;
+        let sample = MediaStreamSample::CreateFromDirect3D11Surface(&surface, timestamp)?;
+        // Copy while the original capture frame is still checked out of its pool.
+        unsafe {
+            frame
+                .device_context()
+                .CopyResource(&texture, frame.as_raw_texture())
+        };
+        // Publish the count before the receiver can take this sample.
+        self.queued_frames.fetch_add(1, Ordering::Relaxed);
+        let Err(error) = self.samples.try_send(sample) else {
+            return Ok(true);
+        };
+        self.queued_frames.fetch_sub(1, Ordering::Relaxed);
+        match error {
+            TrySendError::Full(_) => Ok(false),
+            TrySendError::Disconnected(_) => Err(anyhow!("The video encoder disconnected")),
+        }
     }
 
     pub fn finish(self) -> Result<()> {
@@ -156,17 +144,22 @@ impl Encoder {
 
 fn transcode(
     path: PathBuf,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     h264: bool,
     samples: Receiver<MediaStreamSample>,
+    ready: SyncSender<bool>,
+    queued_frames: Arc<AtomicUsize>,
 ) -> Result<()> {
     let input = VideoEncodingProperties::CreateUncompressed(
         &MediaEncodingSubtypes::Bgra8()?,
         width,
         height,
     )?;
+    // Matching nominal rates lets MediaTranscoder preserve the submitted sample timestamps.
+    input.FrameRate()?.SetNumerator(NOMINAL_FRAME_RATE)?;
+    input.FrameRate()?.SetDenominator(1)?;
     let stream = MediaStreamSource::CreateFromDescriptor(&VideoStreamDescriptor::Create(&input)?)?;
+    // Zero prefetch can produce black frames in the MediaTranscoder path.
     stream.SetBufferTime(Duration::from_millis(30).into())?;
     stream.Starting(&TypedEventHandler::<
         MediaStreamSource,
@@ -178,6 +171,7 @@ fn transcode(
             .SetActualStartPosition(TimeSpan { Duration: 0 })
     }))?;
     let samples = Arc::new(Mutex::new(samples));
+    let first_request = Once::new();
     stream.SampleRequested(&TypedEventHandler::<
         MediaStreamSource,
         MediaStreamSourceSampleRequestedEventArgs,
@@ -189,10 +183,14 @@ fn transcode(
         let completion = deferral.clone();
         let samples = samples.clone();
         let source = stream.clone();
-        // Waiting for a frame must not block the thread that dispatches Processed events.
+        let queued_frames = queued_frames.clone();
+        // Defer the request while waiting for capture to produce another frame.
         let scheduled = ThreadPool::RunAsync(&WorkItemHandler::new(move |_| {
             let rx = samples.lock().unwrap_or_else(|err| err.into_inner());
             let sample = rx.recv().ok();
+            if sample.is_some() {
+                queued_frames.fetch_sub(1, Ordering::Relaxed);
+            }
             let sent = request.SetSample(sample.as_ref());
             drop(rx);
             let completed = completion.Complete();
@@ -207,6 +205,10 @@ fn transcode(
             let _ = stream.NotifyError(MediaStreamSourceErrorStatus::Other);
             return Err(error);
         }
+        // Start capture once Media Foundation can consume frames on the prepared stream.
+        first_request.call_once(|| {
+            let _ = ready.try_send(true);
+        });
         Ok(())
     }))?;
 
@@ -219,7 +221,7 @@ fn transcode(
     video.SetWidth(width)?;
     video.SetHeight(height)?;
     video.SetBitrate(40_000_000)?;
-    video.FrameRate()?.SetNumerator(120)?;
+    video.FrameRate()?.SetNumerator(NOMINAL_FRAME_RATE)?;
     video.FrameRate()?.SetDenominator(1)?;
     video.PixelAspectRatio()?.SetNumerator(1)?;
     video.PixelAspectRatio()?.SetDenominator(1)?;

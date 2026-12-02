@@ -37,7 +37,28 @@ def read_media(path):
     return streams, packets
 
 
-def verify(session):
+def check_black_frames(path):
+    result = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0",
+            "-vf", "scale=160:90,format=yuv420p,signalstats,"
+            "metadata=mode=print:key=lavfi.signalstats.YMAX:file=-",
+            "-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-f", "null", "-",
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    prefix = "lavfi.signalstats.YMAX="
+    levels = [
+        int(line[len(prefix):]) for line in result.stdout.splitlines() if line.startswith(prefix)
+    ]
+    if not levels:
+        return ["Black-frame check did not decode any video frames"]
+    black = sum(level <= 20 for level in levels)
+    print(f"Nearly black decoded frames {black}/{len(levels)}")
+    return [f"Unexpected nearly black video frames: {black}"] if black else []
+
+
+def verify(session, expect_no_black_frames=False):
     setup = load_json(session / "setup.json")
     meta = load_json(session / "meta.json")
     frequency = setup["clock"]["qpc_frequency"]
@@ -111,7 +132,13 @@ def verify(session):
     if audio_timestamp_errors:
         errors.append(f"Invalid WASAPI timestamps {audio_timestamp_errors}")
 
-    streams, packets = read_media(session / "recording_000.mkv")
+    media_path = session / "recording_000.mkv"
+    streams, packets = read_media(media_path)
+    if expect_no_black_frames:
+        if "video" in streams:
+            errors.extend(check_black_frames(media_path))
+        else:
+            errors.append("No video track to check for black frames")
     origin = meta["media_start_qpc"]
     video = streams.get("video")
     if (video is not None) != tracks["video"]:
@@ -169,14 +196,19 @@ def verify(session):
         if counts[topic] > 1 and (span := last_qpc[topic] - first_qpc[topic]) > 0:
             rate = (counts[topic] - 1) * frequency / span
             print(f"{name} {rate:.1f}/s ({counts[topic]} events)")
-            if topic == "/video/frame" and rate < 119.5:
-                print("Below the 120 fps capture target")
+            if topic == "/video/frame":
+                config = setup.get("video", {})
+                target = min(config.get("nominal_fps", 120), config.get("max_fps") or float("inf"))
+                if rate < target - 0.5:
+                    print(f"Below the {target:g} fps capture target")
     if not counts["/game/present"]:
         print("No DXGI/D3D9 Present events")
     if audio_discontinuities:
         errors.append(f"WASAPI discontinuities {audio_discontinuities}")
     if dropped := meta.get("video_frames_dropped", 0):
-        print(f"Video frames dropped because encoder slots were full {dropped}")
+        print(f"Video frames dropped before encoding: {dropped}")
+    if skipped := meta.get("video_frames_skipped_by_rate_limit", 0):
+        print(f"Video frames skipped by frame-rate limit: {skipped}")
     print(f"Video frames {len(captured)}, audio blocks {counts['/audio/block']}")
     print(f"Input events {sum(count for topic, count in counts.items() if topic.startswith('/input/'))}")
     return errors
@@ -185,11 +217,15 @@ def verify(session):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path)
+    parser.add_argument(
+        "--expect-no-black-frames", action="store_true",
+        help="Decode video and reject nearly black frames in a controlled test scene",
+    )
     args = parser.parse_args()
     try:
-        errors = verify(args.session)
+        errors = verify(args.session, args.expect_no_black_frames)
     except subprocess.CalledProcessError as error:
-        print(f"ffprobe failed: {error.stderr.strip()}", file=sys.stderr)
+        print(f"{error.cmd[0]} failed: {error.stderr.strip()}", file=sys.stderr)
         return 1
     except (OSError, EOFError, ValueError, KeyError, McapError) as error:
         print(f"Could not read session: {error}", file=sys.stderr)

@@ -1,10 +1,10 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU32;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -19,49 +19,142 @@ use windows_capture::capture::{
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::monitor::Monitor;
 use windows_capture::settings::*;
 use windows_capture::window::Window;
 
-use super::events::{Event, Events};
-use super::video_encoder::Encoder;
-use super::{Clock, ComApartment};
+use super::events::{Event, Events, SessionEnd};
+use super::{Clock, ComApartment, nv12_encoder, software_encoder, video_encoder};
 use crate::audio_timeline::align_packet;
+
+pub enum VideoSource {
+    Window(Window),
+    Monitor(Monitor),
+}
+
+impl TryFrom<VideoSource> for GraphicsCaptureItemType {
+    type Error = windows::core::Error;
+
+    fn try_from(source: VideoSource) -> Result<Self, Self::Error> {
+        match source {
+            VideoSource::Window(window) => window.try_into(),
+            VideoSource::Monitor(monitor) => monitor.try_into(),
+        }
+    }
+}
+
+pub struct VideoSettings {
+    path: PathBuf,
+    events: Events,
+    clock: Clock,
+    h264: bool,
+    max_fps: Option<NonZeroU32>,
+}
+
+enum Encoder {
+    Nv12(nv12_encoder::Encoder),
+    Software(software_encoder::Encoder),
+    Buffered(video_encoder::Encoder),
+}
+
+impl Encoder {
+    fn start(frame: &Frame<'_>, path: PathBuf, h264: bool) -> Result<Self> {
+        let size = (frame.width(), frame.height());
+        match nv12_encoder::Encoder::start(
+            frame.device(),
+            frame.device_context(),
+            size,
+            path.clone(),
+            h264,
+        ) {
+            Ok(encoder) => Ok(Self::Nv12(encoder)),
+            // A timed-out worker may still be opening the same output file.
+            Err(error) if is_startup_timeout(&error) => Err(error),
+            Err(error) => {
+                eprintln!("Direct NV12 encoding unavailable: {error:#}");
+                match software_encoder::Encoder::start(size, path.clone(), h264) {
+                    Ok(encoder) => {
+                        eprintln!("Using the software NV12 sink writer");
+                        Ok(Self::Software(encoder))
+                    }
+                    Err(error) if is_startup_timeout(&error) => Err(error),
+                    Err(error) => {
+                        eprintln!(
+                            "Software NV12 encoding unavailable; using buffered encoding: {error:#}"
+                        );
+                        video_encoder::Encoder::start(size, path, h264)
+                            .map(Self::Buffered)
+                            .context("Preparing buffered video encoder")
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Nv12(encoder) => encoder.is_finished(),
+            Self::Software(encoder) => encoder.is_finished(),
+            Self::Buffered(encoder) => encoder.is_finished(),
+        }
+    }
+
+    fn enqueue(&mut self, frame: &mut Frame<'_>, pts: i64) -> Result<bool> {
+        match self {
+            Self::Nv12(encoder) => encoder.enqueue(frame, pts),
+            Self::Software(encoder) => encoder.enqueue(frame, pts),
+            Self::Buffered(encoder) => encoder.enqueue(frame, TimeSpan { Duration: pts }),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self::Nv12(encoder) => encoder.finish(),
+            Self::Software(encoder) => encoder.finish(),
+            Self::Buffered(encoder) => encoder.finish(),
+        }
+    }
+}
+
+fn is_startup_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+}
 
 pub struct Video {
     path: PathBuf,
     events: Option<Events>,
     clock: Clock,
     h264: bool,
-    encoder: Option<Encoder>,
+    encoder: Option<((u32, u32), Encoder)>,
     first_hns: Option<i64>,
+    max_fps: Option<NonZeroU32>,
+    next_frame_slot: u128,
     frames: u64,
     dropped: u64,
-    size: (u32, u32),
+    rate_limited: u64,
     resized: bool,
 }
 
 impl Video {
     pub fn start(
-        window: Window,
+        source: VideoSource,
         path: PathBuf,
         events: Events,
         clock: Clock,
         h264: bool,
+        max_fps: Option<NonZeroU32>,
     ) -> Result<CaptureControl<Self, anyhow::Error>> {
-        let capture = Self {
+        let capture = VideoSettings {
             path,
-            events: Some(events),
+            events,
             clock,
             h264,
-            encoder: None,
-            first_hns: None,
-            frames: 0,
-            dropped: 0,
-            size: (0, 0),
-            resized: false,
+            max_fps,
         };
         let settings = Settings::new(
-            window,
+            source,
             CursorCaptureSettings::Default,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
@@ -74,7 +167,9 @@ impl Video {
     }
 
     pub fn encoder_finished(&self) -> bool {
-        self.encoder.as_ref().is_some_and(Encoder::is_finished)
+        self.encoder
+            .as_ref()
+            .is_some_and(|(_, encoder)| encoder.is_finished())
     }
 
     pub fn finish(&mut self) -> VideoResult {
@@ -83,11 +178,16 @@ impl Video {
             .encoder
             .take()
             .context("No video frames were captured")
-            .and_then(Encoder::finish);
+            .and_then(|(_, encoder)| encoder.finish())
+            .and_then(|()| {
+                ensure!(self.frames > 0, "No video frames were captured");
+                Ok(())
+            });
         VideoResult {
             first_qpc: self.first_hns.map(|hns| self.clock.hns_to_qpc(hns as u64)),
             frames: self.frames,
             dropped: self.dropped,
+            rate_limited: self.rate_limited,
             resized: self.resized,
             finalized,
         }
@@ -98,16 +198,37 @@ pub struct VideoResult {
     pub first_qpc: Option<u64>,
     pub frames: u64,
     pub dropped: u64,
+    pub rate_limited: u64,
     pub resized: bool,
     pub finalized: Result<()>,
 }
 
 impl GraphicsCaptureApiHandler for Video {
-    type Flags = Self;
+    type Flags = VideoSettings;
     type Error = anyhow::Error;
 
-    fn new(ctx: CaptureContext<Self>) -> Result<Self> {
-        Ok(ctx.flags)
+    fn new(ctx: CaptureContext<VideoSettings>) -> Result<Self> {
+        let VideoSettings {
+            path,
+            events,
+            clock,
+            h264,
+            max_fps,
+        } = ctx.flags;
+        Ok(Self {
+            path,
+            events: Some(events),
+            clock,
+            h264,
+            encoder: None,
+            first_hns: None,
+            max_fps,
+            next_frame_slot: 0,
+            frames: 0,
+            dropped: 0,
+            rate_limited: 0,
+            resized: false,
+        })
     }
 
     fn on_frame_arrived(
@@ -120,30 +241,42 @@ impl GraphicsCaptureApiHandler for Video {
         };
         let hns = frame.timestamp()?.Duration;
         let capture_qpc = self.clock.hns_to_qpc(hns as u64);
-        if capture_qpc < self.clock.start_qpc {
+        if capture_qpc < self.clock.start_qpc || !events.includes(capture_qpc) {
             return Ok(());
         }
         let size = (frame.width(), frame.height());
-        if self.encoder.is_none() {
-            self.size = size;
-            self.encoder = Some(Encoder::start(frame, self.path.clone(), self.h264)?);
-        }
-        if size != self.size {
-            self.resized = true;
-            control.stop();
-            return Ok(());
+        match self.encoder.as_ref() {
+            None => {
+                // Windows can report window bounds before capture that differ from
+                // the dimensions of the first frame delivered by the capture pool.
+                let encoder = Encoder::start(frame, self.path.clone(), self.h264)
+                    .context("Preparing video encoder for the first captured frame")?;
+                self.encoder = Some((size, encoder));
+            }
+            Some((initial_size, _)) if size != *initial_size => {
+                self.resized = true;
+                control.stop();
+                return Ok(());
+            }
+            Some(_) => {}
         }
         let pts = hns.saturating_sub(self.first_hns.unwrap_or(hns));
-        if !self
-            .encoder
-            .as_ref()
-            .unwrap()
-            .enqueue(frame, TimeSpan { Duration: pts })?
-        {
+        // Use slots on the source timeline so a 120 fps cap on a 144 Hz display
+        // doesn't skip every other frame as a minimum distance between frames would.
+        let slot = self.max_fps.map(|fps| frame_slot(pts, fps));
+        if slot.is_some_and(|slot| slot < self.next_frame_slot) {
+            self.rate_limited += 1;
+            return Ok(());
+        }
+        let (_, encoder) = self.encoder.as_mut().unwrap();
+        if !encoder.enqueue(frame, pts)? {
             self.dropped += 1;
             return Ok(());
         }
         self.first_hns.get_or_insert(hns);
+        if let Some(slot) = slot {
+            self.next_frame_slot = slot + 1;
+        }
         events.send(
             capture_qpc,
             Event::Video {
@@ -159,6 +292,28 @@ impl GraphicsCaptureApiHandler for Video {
     }
 }
 
+fn frame_slot(pts_100ns: i64, max_fps: NonZeroU32) -> u128 {
+    pts_100ns.max(0) as u128 * u128::from(max_fps.get()) / 10_000_000
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::frame_slot;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn frame_slots_preserve_the_requested_average_on_a_faster_display() {
+        for fps in [60, 120] {
+            let max_fps = NonZeroU32::new(fps).unwrap();
+            let mut slots: Vec<_> = (0..144)
+                .map(|frame| frame_slot(frame * 10_000_000 / 144, max_fps))
+                .collect();
+            slots.dedup();
+            assert_eq!(slots.len(), fps as usize);
+        }
+    }
+}
+
 pub struct AudioResult {
     pub first_qpc: Option<u64>,
     pub frames: u64,
@@ -170,12 +325,12 @@ pub fn start_audio(
     path: PathBuf,
     events: Events,
     clock: Clock,
-    stop: Arc<AtomicBool>,
+    end: Arc<SessionEnd>,
 ) -> Result<(Value, JoinHandle<Result<AudioResult>>)> {
     let (tx, rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let _com = ComApartment::new()?;
-        capture_audio(&path, &events, clock, &stop, tx)
+        capture_audio(&path, &events, clock, &end, tx)
     });
     match rx.recv() {
         Ok(setup) => Ok((setup, worker)),
@@ -192,7 +347,7 @@ fn capture_audio(
     path: &Path,
     events: &Events,
     clock: Clock,
-    stop: &AtomicBool,
+    end: &SessionEnd,
     ready: SyncSender<Value>,
 ) -> Result<AudioResult> {
     let enumerator = DeviceEnumerator::new()?;
@@ -213,6 +368,12 @@ fn capture_audio(
     let reader = client.get_audiocaptureclient()?;
     let stride = format.get_blockalign() as usize;
     let sample_rate = u64::from(format.get_samplespersec());
+    let stream_latency = client.get_stream_latency().unwrap_or(period).max(period);
+    // Loopback can expose audio before the render endpoint plays it. Allow the
+    // stream latency, one scheduling period, and a millisecond of wake jitter.
+    let timestamp_lead_qpc = clock
+        .hns_to_qpc(stream_latency.saturating_add(period).max(0) as u64)
+        .saturating_add(clock.hz.div_ceil(1_000));
     let mut buffer = vec![0; client.get_buffer_size()? as usize * stride];
     let mut wav = Wav::create(path, &format)?;
     client.start_stream()?;
@@ -223,13 +384,14 @@ fn capture_audio(
     }))?;
 
     let mut first = None;
+    let mut seen_packet = false;
     let captured = (|| -> Result<()> {
-        while !stop.load(Ordering::Relaxed) {
+        while !end.is_stopped() {
             match wake.wait_for_event(50) {
                 Ok(()) | Err(WasapiError::EventTimeout) => {}
                 Err(error) => return Err(error.into()),
             }
-            while reader.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Relaxed) {
+            while !end.is_stopped() && reader.get_next_packet_size()?.unwrap_or(0) > 0 {
                 let (samples, info) = reader.read_from_device(&mut buffer)?;
                 if samples == 0 {
                     break;
@@ -240,11 +402,22 @@ fn capture_audio(
                     data_discontinuity,
                     timestamp_error,
                 } = info.flags;
+                // A startup flag has no previous packet to compare with.
+                let discontinuity = seen_packet && data_discontinuity;
+                seen_packet = true;
+                // A loopback packet can arrive before the render timestamp reported for it.
+                let packet_qpc = (u128::from(samples) * u128::from(clock.hz))
+                    .div_ceil(u128::from(sample_rate)) as u64;
+                let max_timestamp_lead = packet_qpc.saturating_add(timestamp_lead_qpc);
                 let qpc = (!timestamp_error && info.timestamp > 0)
                     .then(|| clock.hns_to_qpc(info.timestamp))
-                    .filter(|&qpc| qpc <= received.saturating_add(clock.hz / 100));
+                    .filter(|&qpc| qpc <= received.saturating_add(max_timestamp_lead));
                 if qpc.is_some_and(|qpc| qpc < clock.start_qpc) {
                     continue;
+                }
+                let event_qpc = qpc.unwrap_or(received);
+                if !events.includes(event_qpc) {
+                    break;
                 }
                 first = first.or(qpc);
                 let mut output_sample_offset = None;
@@ -266,7 +439,7 @@ fn capture_audio(
                     }
                 }
                 events.send(
-                    qpc.unwrap_or(received),
+                    event_qpc,
                     Event::Audio {
                         first_sample_qpc: qpc,
                         samples,
@@ -274,7 +447,7 @@ fn capture_audio(
                         skipped_samples,
                         device_position: info.index,
                         silent,
-                        discontinuity: data_discontinuity,
+                        discontinuity,
                         timestamp_error: qpc.is_none(),
                     },
                 );
