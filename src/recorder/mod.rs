@@ -2,6 +2,7 @@ mod adapter;
 mod events;
 mod input;
 mod media;
+mod nv12_encoder;
 mod present;
 mod target;
 mod video_encoder;

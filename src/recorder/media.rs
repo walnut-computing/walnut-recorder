@@ -24,8 +24,7 @@ use windows_capture::settings::*;
 use windows_capture::window::Window;
 
 use super::events::{Event, Events, SessionEnd};
-use super::video_encoder::Encoder;
-use super::{Clock, ComApartment};
+use super::{Clock, ComApartment, nv12_encoder, video_encoder};
 use crate::audio_timeline::align_packet;
 
 struct WindowCaptureItem {
@@ -36,6 +35,43 @@ struct WindowCaptureItem {
 impl From<WindowCaptureItem> for GraphicsCaptureItemType {
     fn from(item: WindowCaptureItem) -> Self {
         Self::Window((item.item, item.window))
+    }
+}
+
+pub struct VideoSettings {
+    path: PathBuf,
+    events: Events,
+    clock: Clock,
+    h264: bool,
+    max_fps: Option<NonZeroU32>,
+    size: (u32, u32),
+}
+
+enum Encoder {
+    Nv12(nv12_encoder::Encoder),
+    Buffered(video_encoder::Encoder),
+}
+
+impl Encoder {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Nv12(encoder) => encoder.is_finished(),
+            Self::Buffered(encoder) => encoder.is_finished(),
+        }
+    }
+
+    fn enqueue(&mut self, frame: &Frame<'_>, pts: i64) -> Result<bool> {
+        match self {
+            Self::Nv12(encoder) => encoder.enqueue(frame, pts),
+            Self::Buffered(encoder) => encoder.enqueue(frame, TimeSpan { Duration: pts }),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self::Nv12(encoder) => encoder.finish(),
+            Self::Buffered(encoder) => encoder.finish(),
+        }
     }
 }
 
@@ -69,19 +105,13 @@ impl Video {
         let size = capture_item.Size().context("Reading capture item size")?;
         ensure!(size.Width > 0 && size.Height > 0, "Capture item has no size");
         let size = (size.Width as u32, size.Height as u32);
-        let encoder = Encoder::start(size, path, h264).context("Preparing video encoder")?;
-        let capture = Self {
-            events: Some(events),
+        let capture = VideoSettings {
+            path,
+            events,
             clock,
-            encoder: Some(encoder),
-            first_hns: None,
+            h264,
             max_fps,
-            next_frame_slot: 0,
-            frames: 0,
-            dropped: 0,
-            rate_limited: 0,
             size,
-            resized: false,
         };
         let settings = Settings::new(
             WindowCaptureItem {
@@ -135,11 +165,54 @@ pub struct VideoResult {
 }
 
 impl GraphicsCaptureApiHandler for Video {
-    type Flags = Self;
+    type Flags = VideoSettings;
     type Error = anyhow::Error;
 
-    fn new(ctx: CaptureContext<Self>) -> Result<Self> {
-        Ok(ctx.flags)
+    fn new(ctx: CaptureContext<VideoSettings>) -> Result<Self> {
+        let VideoSettings {
+            path,
+            events,
+            clock,
+            h264,
+            max_fps,
+            size,
+        } = ctx.flags;
+        let encoder = match nv12_encoder::Encoder::start(
+            &ctx.device,
+            &ctx.device_context,
+            size,
+            path.clone(),
+            h264,
+        ) {
+            Ok(encoder) => Encoder::Nv12(encoder),
+            // A timed-out worker may still be opening the same output file.
+            Err(error)
+                if error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                eprintln!("Direct NV12 encoding unavailable; using buffered encoding: {error:#}");
+                Encoder::Buffered(
+                    video_encoder::Encoder::start(size, path, h264)
+                        .context("Preparing buffered video encoder")?,
+                )
+            }
+        };
+        Ok(Self {
+            events: Some(events),
+            clock,
+            encoder: Some(encoder),
+            first_hns: None,
+            max_fps,
+            next_frame_slot: 0,
+            frames: 0,
+            dropped: 0,
+            rate_limited: 0,
+            size,
+            resized: false,
+        })
     }
 
     fn on_frame_arrived(
@@ -173,7 +246,7 @@ impl GraphicsCaptureApiHandler for Video {
             .encoder
             .as_mut()
             .unwrap()
-            .enqueue(frame, TimeSpan { Duration: pts })?
+            .enqueue(frame, pts)?
         {
             self.dropped += 1;
             return Ok(());

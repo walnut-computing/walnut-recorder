@@ -159,9 +159,8 @@ fn transcode(
     input.FrameRate()?.SetNumerator(NOMINAL_FRAME_RATE)?;
     input.FrameRate()?.SetDenominator(1)?;
     let stream = MediaStreamSource::CreateFromDescriptor(&VideoStreamDescriptor::Create(&input)?)?;
-    // Serve live frames on demand. The bounded capture queue absorbs short stalls
-    // without asking Media Foundation to prefetch and retain extra GPU surfaces.
-    stream.SetBufferTime(Duration::ZERO.into())?;
+    // Zero prefetch can produce black frames in the MediaTranscoder path.
+    stream.SetBufferTime(Duration::from_millis(30).into())?;
     stream.Starting(&TypedEventHandler::<
         MediaStreamSource,
         MediaStreamSourceStartingEventArgs,
