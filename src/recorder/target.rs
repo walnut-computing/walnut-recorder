@@ -1,3 +1,4 @@
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -7,6 +8,10 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
     MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
+    VerQueryValueW,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
@@ -15,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, IsWindow, SPI_GETMOUSE, SPI_GETMOUSESPEED,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR, w};
 use windows_capture::window::Window;
 
 struct Process(HANDLE);
@@ -145,6 +150,39 @@ impl Target {
             "window_covers_monitor": self.rect() == Some([rect.left, rect.top, rect.right, rect.bottom]),
         }))
     }
+}
+
+pub(super) fn executable_version(path: &Path) -> Option<Value> {
+    let path = std::path::absolute(path).ok()?;
+    let encoded: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let path = PCWSTR(encoded.as_ptr());
+    let size = unsafe { GetFileVersionInfoSizeW(path, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut resource = vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(path, None, size, resource.as_mut_ptr().cast()) }.ok()?;
+    let mut value = std::ptr::null_mut();
+    let mut length = 0u32;
+    let found =
+        unsafe { VerQueryValueW(resource.as_ptr().cast(), w!("\\"), &mut value, &mut length) };
+    if !found.as_bool() || value.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    // The root value points into the live version resource and may be unaligned.
+    let version = unsafe { value.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    if version.dwSignature != VS_FFI_SIGNATURE as u32 {
+        return None;
+    }
+    let dotted = |ms: u32, ls: u32| {
+        (ms != 0 || ls != 0)
+            .then(|| format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff))
+    };
+    Some(json!({
+        "source": "executable_resource",
+        "file": dotted(version.dwFileVersionMS, version.dwFileVersionLS),
+        "product": dotted(version.dwProductVersionMS, version.dwProductVersionLS),
+    }))
 }
 
 pub fn mouse_settings(dpi: Option<u32>) -> Value {

@@ -1,5 +1,6 @@
 mod agit_dpi;
 mod events;
+mod hardware;
 mod input;
 mod media;
 mod nv12_encoder;
@@ -46,6 +47,12 @@ struct Cli {
 enum Commands {
     /// Start recording an already running game.
     Record(RecordArgs),
+    /// Read a game's locally saved settings without starting a recording.
+    Settings {
+        /// Game executable name, or its full path for install-local settings.
+        #[arg(long)]
+        exe: PathBuf,
+    },
     /// Upload a previously finalized session and wait for the result.
     Upload {
         #[arg(long)]
@@ -63,6 +70,15 @@ struct RecordArgs {
     out: PathBuf,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     dpi: Option<u32>,
+    /// In-game mouse sensitivity in the game's own units.
+    #[arg(long, value_parser = parse_sensitivity)]
+    sensitivity: Option<f64>,
+    /// In-game aim-down-sights sensitivity in the game's own units.
+    #[arg(long, value_parser = parse_sensitivity)]
+    ads_sensitivity: Option<f64>,
+    /// Mouse polling rate in Hz, as configured on the device.
+    #[arg(long)]
+    polling_hz: Option<NonZeroU32>,
     /// Save the in-game Overwatch mouse sensitivity entered by the user.
     #[arg(long, value_name = "VALUE")]
     overwatch_sensitivity: Option<f64>,
@@ -77,6 +93,16 @@ struct RecordArgs {
     /// Send the finalized session to an HTTPS S3 upload server in the background.
     #[arg(long, value_name = "REMOTE:PATH")]
     upload_to: Option<UploadDestination>,
+}
+
+fn parse_sensitivity(value: &str) -> Result<f64, String> {
+    let sensitivity: f64 = value
+        .parse()
+        .map_err(|_| "Expected a non-negative number".to_owned())?;
+    if !sensitivity.is_finite() || sensitivity < 0.0 {
+        return Err("Expected a finite, non-negative number".to_owned());
+    }
+    Ok(sensitivity)
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +164,19 @@ impl Clock {
 pub fn run() -> Result<()> {
     match Cli::parse().command {
         Commands::Record(args) => record(args),
+        Commands::Settings { exe } => {
+            let adapter = game_adapters::for_executable(&exe);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "exe": exe,
+                    "adapter": adapter.id(),
+                    "executable_version": target::executable_version(&exe),
+                    "game_settings": adapter.read_settings(),
+                }))?
+            );
+            Ok(())
+        }
         Commands::Upload { session, upload_to } => upload::upload_session(&session, &upload_to),
     }
 }
@@ -147,6 +186,9 @@ fn record(args: RecordArgs) -> Result<()> {
         exe,
         out,
         dpi,
+        sensitivity,
+        ads_sensitivity,
+        polling_hz,
         overwatch_sensitivity,
         note,
         h264,
@@ -172,6 +214,8 @@ fn record(args: RecordArgs) -> Result<()> {
         settings["mouse_sensitivity_source"] = json!("user");
     }
     media::check_ffmpeg()?;
+    let hardware = hardware::snapshot();
+    let executable_version = target::executable_version(&target.path);
     let clock = Clock::new()?;
     let agit = if dpi.is_none() {
         agit_dpi::AgitDpi::detect()
@@ -179,18 +223,28 @@ fn record(args: RecordArgs) -> Result<()> {
         None
     };
     let agit_dpi = agit.as_ref().and_then(agit_dpi::AgitDpi::read);
+    fs::create_dir_all(&out)?;
+    let session = fs::canonicalize(&out)?.join(format!("session_{}", clock.start_ns));
+    fs::create_dir(&session)?;
     let mut mouse = target::mouse_settings(dpi);
     if let Some(value) = agit_dpi {
         mouse["dpi"] = json!({"source": agit_dpi::SOURCE, "value": value});
     }
-    fs::create_dir_all(&out)?;
-    let session = fs::canonicalize(&out)?.join(format!("session_{}", clock.start_ns));
-    fs::create_dir(&session)?;
+    for (key, value) in [
+        ("in_game_sensitivity", sensitivity.map(Value::from)),
+        ("ads_sensitivity", ads_sensitivity.map(Value::from)),
+        ("polling_hz", polling_hz.map(|hz| Value::from(hz.get()))),
+    ] {
+        if let Some(value) = value {
+            mouse[key] = json!({"source": "user", "value": value});
+        }
+    }
     let mut setup = json!({
         "format_version": 1,
         "clock": {"qpc_frequency": clock.hz, "start_qpc": clock.start_qpc, "start_unix_ns": clock.start_ns},
-        "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()},
+        "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect(), "executable_version": executable_version},
         "display": target.display(),
+        "hardware": hardware,
         "mouse": mouse,
         "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120, "max_fps": max_fps},
         "game_settings": game_settings,
