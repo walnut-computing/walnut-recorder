@@ -11,7 +11,7 @@ cargo build --release --locked
 .\target\release\walnut-recorder.exe record --exe Game.exe --dpi 800 --note "fov=103; audio=7.1" --out D:\rec
 ```
 
-게임을 먼저 실행합니다. `--dpi`, `--note`, `--out`은 선택 항목입니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. Ctrl+C, 대상 창 닫힘 또는 창 크기 변경 시 녹화를 마치고 MKV를 생성합니다.
+게임을 먼저 실행하고 최소화된 창을 복원합니다. `--dpi`, `--note`, `--out`은 선택 항목입니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. H.264 인코더의 명목 프레임레이트는 30fps이며 각 프레임의 캡처 시각은 유지합니다. Ctrl+C, 대상 창 닫힘, 최소화 또는 창 크기 변경 시 녹화를 마치고 MKV를 생성합니다.
 
 세션 폴더에는 환경 스냅샷 `setup.json`, 종료 요약 `meta.json`, `recording_000.mkv`, `events_000.mcap`이 생깁니다. 입력을 수신할 때 대상 창이 포그라운드인지 확인합니다. 동시 입력을 복원할 때는 `/system/focus` 상실 시 눌린 키·버튼 상태를 초기화합니다. 오디오는 기본 재생 장치에서 나오는 시스템 믹스이며 채널 수와 샘플레이트를 유지합니다. FLAC 저장 시 부동소수점 샘플은 정수로 변환합니다. ETW를 시작할 수 없으면 메시지를 출력하고 나머지 스트림을 계속 기록합니다.
 
@@ -27,7 +27,7 @@ python tools/verify.py $session.FullName
 
 검증기는 토픽별 QPC 순서, 이벤트 큐 손실, 영상 프레임과 MKV 패킷의 시간, 오디오 형식·길이·끊김을 검사합니다. 캡처 FPS와 DXGI/D3D9 Present 호출 빈도를 별도로 출력합니다.
 
-오디오 장치가 녹화 도중 끊기면 영상 녹화는 계속됩니다. 종료 시 정상적으로 닫힌 트랙을 MKV에 담고, `meta.json`에 스트림별 오류와 시작 QPC를 기록합니다. MKV 생성에 실패하면 중간 파일과 `meta.json`을 보존합니다. 인코더에 빈 텍스처 슬롯이 없어 건너뛴 영상 프레임 수는 `video_frames_dropped`에 기록합니다.
+오디오 장치가 녹화 도중 끊기면 영상 녹화는 계속됩니다. 종료 시 정상적으로 닫힌 트랙을 MKV에 담고, `meta.json`에 스트림별 오류와 시작 QPC를 기록합니다. MKV 생성에 실패하면 중간 파일과 `meta.json`을 보존합니다. 인코더 대기열이 가득 차 건너뛴 영상 프레임 수는 `video_frames_dropped`에 기록합니다.
 
 ## 첫 버전의 범위
 
