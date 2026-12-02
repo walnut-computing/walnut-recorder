@@ -1,4 +1,7 @@
+mod blizzard;
+mod other;
 mod overwatch;
+mod regional;
 
 use std::path::{Path, PathBuf};
 
@@ -35,12 +38,14 @@ pub(crate) fn for_executable(executable: &Path) -> Box<dyn GameAdapter> {
     select(executable, documents_folder)
 }
 
-fn select(executable: &Path, documents: impl FnOnce() -> Option<PathBuf>) -> Box<dyn GameAdapter> {
+fn select(executable: &Path, documents: impl Fn() -> Option<PathBuf>) -> Box<dyn GameAdapter> {
     if OverwatchAdapter::matches(executable) {
-        Box::new(OverwatchAdapter::new(documents()))
-    } else {
-        Box::new(GenericAdapter)
+        return Box::new(OverwatchAdapter::new(documents()));
     }
+    blizzard::for_executable(executable, &documents)
+        .or_else(|| other::for_executable(executable, &documents))
+        .or_else(|| regional::for_executable(executable))
+        .unwrap_or_else(|| Box::new(GenericAdapter))
 }
 
 #[cfg(windows)]

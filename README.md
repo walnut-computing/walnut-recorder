@@ -8,10 +8,10 @@ Windows 10 빌드 1903 이상 또는 Windows 11, Rust stable, `PATH`상의 `ffmp
 
 ```powershell
 cargo build --release --locked
-.\target\release\walnut-recorder.exe record --exe Game.exe --dpi 800 --note "fov=103; audio=7.1" --out D:\rec
+.\target\release\walnut-recorder.exe record --exe Game.exe --dpi 800 --sensitivity 2.5 --polling-hz 1000 --out D:\rec
 ```
 
-게임을 먼저 실행합니다. `--dpi`, `--note`, `--out`은 선택 항목입니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. Ctrl+C, 대상 창 닫힘 또는 창 크기 변경 시 녹화를 마치고 MKV를 생성합니다.
+게임을 먼저 실행합니다. `--dpi`, `--sensitivity`, `--ads-sensitivity`, `--polling-hz`, `--note`, `--out`은 선택 항목입니다. 직접 입력한 마우스 값은 `setup.json`의 `mouse`에 `source: user`로 기록됩니다. 감도는 게임에 표시되는 단위 그대로 입력합니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. Ctrl+C, 대상 창 닫힘 또는 창 크기 변경 시 녹화를 마치고 MKV를 생성합니다.
 
 녹화 중 게임 부하를 줄이려면 `--max-fps 60`으로 평균 영상 프레임 수를 제한할 수 있습니다. 옵션을 생략하면 기존 캡처 속도로 녹화합니다. 프레임 제한으로 건너뛴 수는 `meta.json`의 `video_frames_skipped_by_rate_limit`에 표시됩니다.
 
@@ -20,6 +20,27 @@ cargo build --release --locked
 ### 메이플 아지트 마우스
 
 MAPLE AGIT MOUSE 프로그램을 실행한 상태에서 녹화를 시작하면 활성 프로필의 DPI가 `setup.json`의 `mouse.dpi`에 저장됩니다. 녹화 중에는 프로그램의 설정 DB를 250ms마다 읽고, 감지한 변경값을 `events_000.mcap`의 `/input/mouse_dpi`에 기록합니다. 이벤트 시각은 DB에서 변경을 감지한 시각입니다. `--dpi`를 지정하면 입력한 값을 사용합니다.
+
+### 게임 설정과 하드웨어
+
+게임을 실행하지 않고 로컬 설정 수집 결과를 확인할 수 있습니다. 설치 폴더의 설정 파일을 사용하는 게임은 실행 파일 전체 경로를 지정합니다.
+
+```powershell
+.\target\release\walnut-recorder.exe settings --exe Overwatch.exe
+```
+
+지원되는 게임은 로컬 파일 또는 레지스트리에서 확인된 설정 키를 읽습니다. `game_settings` 값이 `null`이면 해당 어댑터에서 읽을 수 있는 설정이 없었다는 뜻입니다. 새 게임은 Windows가 캡처할 수 있는 창을 실행한 뒤 `record --exe`로 지정할 수 있습니다.
+
+| 게임 | 설정 자동 수집 범위 |
+| --- | --- |
+| Overwatch, StarCraft, StarCraft II, Heroes of the Storm, Warcraft III, World of Warcraft 리테일·클래식, Diablo II: Resurrected, Diablo III, Diablo IV | 게임별로 로컬에 저장된 영상·입력·오디오 설정 중 지원되는 항목 |
+| Diablo Immortal | 설치 파일의 그래픽 프리셋 |
+| PUBG, League of Legends, VALORANT, Fortnite, Apex Legends, Path of Exile 1·2, Roblox, Minecraft Java, Rust, Left 4 Dead 2, The First Descendant | 게임별로 로컬에 저장된 영상·입력 설정 중 지원되는 항목 |
+| Wuthering Waves, Throne and Liberty, Monster Hunter Rise·Wilds | 로컬 영상·그래픽 설정 중 지원되는 항목 |
+
+게임별 설정은 시작 시점에 확인한 로컬 값입니다. 지원 범위는 게임과 파일에 따라 달라집니다. 예를 들어 Overwatch의 인게임 감도는 직접 입력할 수 있습니다. Diablo Immortal의 설치 프리셋은 `source: game_graphics_preset`으로 표시됩니다.
+
+공통 `hardware` 스냅샷에는 CPU 모델과 코어 수, RAM, 그래픽 어댑터와 전용 VRAM·드라이버, Windows 버전 및 빌드가 포함됩니다. 자동 수집에 성공한 값은 `source: probe`로 기록됩니다. 실행 파일의 Windows 버전 리소스가 있으면 `target.executable_version`에도 저장합니다.
 
 ### 오버워치 설정
 
