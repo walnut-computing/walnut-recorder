@@ -139,7 +139,7 @@ pub fn run() -> Result<()> {
         "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()},
         "display": target.display(),
         "mouse": target::mouse_settings(dpi),
-        "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120},
+        "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": video_encoder::nominal_fps(h264)},
         "game_settings": adapter.read_settings(),
         "note": note.as_ref().map(|value| json!({"source": "user", "value": value})),
     });
@@ -214,6 +214,7 @@ pub fn run() -> Result<()> {
                 .is_some_and(|video| video.encoder_finished());
         !setup_written
             || stop.load(Ordering::Relaxed)
+            || target.minimized()
             || writer.is_finished()
             || video_stopped
             || (video.is_none() && audio_stopped)

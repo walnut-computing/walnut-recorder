@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, IsWindow, SPI_GETMOUSE, SPI_GETMOUSESPEED,
+    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, SPI_GETMOUSE, SPI_GETMOUSESPEED,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, PWSTR};
@@ -41,6 +41,7 @@ impl Target {
         let mut candidates = Window::enumerate()?;
         candidates.sort_by_key(|window| window.as_raw_hwnd() != foreground.0);
         let mut path_buffer = vec![0u16; 32768];
+        let mut found_minimized = false;
 
         for window in candidates {
             if !window.is_valid() {
@@ -83,6 +84,10 @@ impl Target {
                     path.to_str().unwrap_or_default()
                 };
             if candidate.eq_ignore_ascii_case(exe) {
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    found_minimized = true;
+                    continue;
+                }
                 let title = window.title().unwrap_or_default();
                 return Ok(Self {
                     window,
@@ -94,9 +99,16 @@ impl Target {
                 });
             }
         }
+        if found_minimized {
+            bail!("The window for {exe} is minimized. Restore the game window before recording.");
+        }
         bail!(
             "No visible window found for {exe}. Open the game first and pass its executable name."
         );
+    }
+
+    pub fn minimized(&self) -> bool {
+        unsafe { IsIconic(self.hwnd) }.as_bool()
     }
 
     pub fn is_open(&self) -> bool {
