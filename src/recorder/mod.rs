@@ -1,4 +1,3 @@
-mod adapter;
 mod events;
 mod input;
 mod media;
@@ -23,7 +22,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use adapter::{GameAdapter, GenericAdapter};
+use crate::game_adapters;
 use events::{Event, Events, SessionEnd};
 use input::Input;
 use media::{MediaTracks, Video};
@@ -151,11 +150,7 @@ fn record(args: RecordArgs) -> Result<()> {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _com = ComApartment::new()?;
     let target = Target::find(&exe)?;
-    let mut adapter = GenericAdapter;
-    ensure!(
-        adapter.matches(&target),
-        "The adapter does not support this game"
-    );
+    let mut adapter = game_adapters::for_executable(&target.path);
     media::check_ffmpeg()?;
     let clock = Clock::new()?;
     fs::create_dir_all(&out)?;

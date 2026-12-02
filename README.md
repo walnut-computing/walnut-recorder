@@ -17,6 +17,10 @@ cargo build --release --locked
 
 세션 폴더에는 환경 스냅샷 `setup.json`, 종료 요약 `meta.json`, `recording_000.mkv`, `events_000.mcap`이 생깁니다. 입력을 수신할 때 대상 창이 포그라운드인지 확인합니다. 동시 입력을 복원할 때는 `/system/focus` 상실 시 눌린 키·버튼 상태를 초기화합니다. 오디오는 기본 재생 장치에서 나오는 시스템 믹스이며 채널 수와 샘플레이트를 유지합니다. FLAC 저장 시 부동소수점 샘플은 정수로 변환합니다. ETW를 시작할 수 없으면 메시지를 출력하고 나머지 스트림을 계속 기록합니다.
 
+### 오버워치 설정
+
+`record --exe Overwatch.exe`는 Windows 문서 폴더의 `Overwatch\Settings\Settings_v0.ini`를 녹화 시작 시 읽습니다. 파일에 있는 FOV, 해상도·주사율 설정, FPS 제한, 렌더 스케일, HUD 여백, GPU 정보, 오디오 옵션을 `setup.json`의 `game_settings`에 저장합니다. 가로·세로 크기가 모두 있으면 해당 모드의 화면비도 계산합니다. 실제 디스플레이 모드와 오디오 채널은 `setup.json`의 `display`와 `audio`에서 확인할 수 있습니다. 설정 파일을 읽을 수 없으면 `game_settings`를 `null`로 저장하고 녹화를 계속합니다.
+
 ## 네이버 클라우드 서버에 업로드
 
 업로드 전용 Ubuntu 24.04 서버에서 `sudo bash deploy/ncp/setup-upload.sh PUBLIC_IP`를 실행합니다. 새 서버의 ACG에 HTTPS용 TCP 443을 허용합니다. Caddy가 HTTPS 인증서를 발급·갱신하고, SeaweedFS가 서버의 `/var/lib/walnut-upload`에 `walnut-recordings` 버킷을 저장합니다. 별도 저장 볼륨을 사용하는 서버에서는 설치 전에 이 경로에 볼륨을 마운트합니다.
