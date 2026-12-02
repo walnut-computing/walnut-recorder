@@ -71,7 +71,11 @@ struct RecordArgs {
     #[arg(long)]
     max_fps: Option<NonZeroU32>,
     /// Send the finalized session to an HTTPS S3 upload server in the background.
-    #[arg(long, value_name = "REMOTE:PATH")]
+    #[arg(
+        long,
+        value_name = "REMOTE:PATH",
+        default_value = "walnut-ncp:walnut-recordings"
+    )]
     upload_to: Option<UploadDestination>,
 }
 
