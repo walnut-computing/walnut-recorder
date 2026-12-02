@@ -17,6 +17,10 @@ cargo build --release --locked
 
 세션 폴더에는 환경 스냅샷 `setup.json`, 종료 요약 `meta.json`, `recording_000.mkv`, `events_000.mcap`이 생깁니다. 입력을 수신할 때 대상 창이 포그라운드인지 확인합니다. 동시 입력을 복원할 때는 `/system/focus` 상실 시 눌린 키·버튼 상태를 초기화합니다. 오디오는 기본 재생 장치에서 나오는 시스템 믹스이며 채널 수와 샘플레이트를 유지합니다. FLAC 저장 시 부동소수점 샘플은 정수로 변환합니다. ETW를 시작할 수 없으면 메시지를 출력하고 나머지 스트림을 계속 기록합니다.
 
+### 메이플 아지트 마우스
+
+MAPLE AGIT MOUSE 프로그램을 실행한 상태에서 녹화를 시작하면 활성 프로필의 DPI가 `setup.json`의 `mouse.dpi`에 저장됩니다. 녹화 중에는 프로그램의 설정 DB를 250ms마다 읽고, 감지한 변경값을 `events_000.mcap`의 `/input/mouse_dpi`에 기록합니다. 이벤트 시각은 DB에서 변경을 감지한 시각입니다. `--dpi`를 지정하면 입력한 값을 사용합니다.
+
 ### 오버워치 설정
 
 게임 내 마우스 감도를 기록하려면 실제 설정값을 `--overwatch-sensitivity 4.5`처럼 지정합니다. 값은 `setup.json`의 `game_settings.mouse_sensitivity`에 숫자로 저장됩니다.

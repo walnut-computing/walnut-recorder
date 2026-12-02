@@ -1,3 +1,4 @@
+mod agit_dpi;
 mod events;
 mod input;
 mod media;
@@ -172,6 +173,16 @@ fn record(args: RecordArgs) -> Result<()> {
     }
     media::check_ffmpeg()?;
     let clock = Clock::new()?;
+    let agit = if dpi.is_none() {
+        agit_dpi::AgitDpi::detect()
+    } else {
+        None
+    };
+    let agit_dpi = agit.as_ref().and_then(agit_dpi::AgitDpi::read);
+    let mut mouse = target::mouse_settings(dpi);
+    if let Some(value) = agit_dpi {
+        mouse["dpi"] = json!({"source": agit_dpi::SOURCE, "value": value});
+    }
     fs::create_dir_all(&out)?;
     let session = fs::canonicalize(&out)?.join(format!("session_{}", clock.start_ns));
     fs::create_dir(&session)?;
@@ -180,7 +191,7 @@ fn record(args: RecordArgs) -> Result<()> {
         "clock": {"qpc_frequency": clock.hz, "start_qpc": clock.start_qpc, "start_unix_ns": clock.start_ns},
         "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()},
         "display": target.display(),
-        "mouse": target::mouse_settings(dpi),
+        "mouse": mouse,
         "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120, "max_fps": max_fps},
         "game_settings": game_settings,
         "note": note.as_ref().map(|value| json!({"source": "user", "value": value})),
@@ -194,6 +205,13 @@ fn record(args: RecordArgs) -> Result<()> {
     })?;
     let input = Input::register().context("Registering keyboard and mouse Raw Input")?;
     let (events, writer) = Events::start(&session.join("events_000.mcap"), clock, end.clone())?;
+    let dpi_watcher = agit.and_then(|agit| match agit.watch(events.clone(), agit_dpi) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!("MAPLE AGIT MOUSE DPI tracking is unavailable: {error}");
+            None
+        }
+    });
     let video_path = session.join("video.mp4");
     let audio_path = session.join("audio.wav");
     let mut errors = BTreeMap::new();
@@ -267,6 +285,12 @@ fn record(args: RecordArgs) -> Result<()> {
     });
     let end_qpc = end.stop();
     drop(input);
+    if let Some((stop, worker)) = dpi_watcher {
+        drop(stop);
+        if worker.join().is_err() {
+            eprintln!("MAPLE AGIT MOUSE DPI tracking stopped unexpectedly.");
+        }
+    }
 
     let etw = present.map(PresentTrace::finish).transpose();
     let video = video.zip(video_callback).map(|(video, callback)| {

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,10 @@ pub enum Event {
         down: bool,
         device_id: usize,
     },
+    MouseDpi {
+        dpi: u32,
+        source: &'static str,
+    },
     MouseMove {
         dx: i32,
         dy: i32,
@@ -113,6 +117,7 @@ impl Event {
             Self::Key { .. } => "/input/key",
             Self::MouseButton { .. } => "/input/mouse_button",
             Self::MouseMove { .. } => "/input/mouse_move",
+            Self::MouseDpi { .. } => "/input/mouse_dpi",
             Self::Wheel { .. } => "/input/wheel",
             Self::Focus { .. } => "/system/focus",
             Self::Video { .. } => "/video/frame",
