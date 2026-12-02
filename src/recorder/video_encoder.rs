@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,7 +26,15 @@ use windows::System::Threading::{ThreadPool, WorkItemHandler};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
@@ -43,6 +52,7 @@ pub(super) fn nominal_fps(h264: bool) -> u32 {
 
 pub struct Encoder {
     desc: D3D11_TEXTURE2D_DESC,
+    converter: Option<VideoConverter>,
     samples: SyncSender<MediaStreamSample>,
     queued: Arc<AtomicUsize>,
     worker: JoinHandle<Result<()>>,
@@ -58,6 +68,18 @@ impl Encoder {
         desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         desc.CPUAccessFlags = 0;
         desc.MiscFlags = 0;
+        let converter = match VideoConverter::new(frame, &desc) {
+            Ok(converter) => Some(converter),
+            Err(error) => {
+                eprintln!("D3D11 NV12 conversion unavailable, using BGRA: {error:#}");
+                None
+            }
+        };
+        let nv12 = converter.is_some();
+        if nv12 {
+            desc.Format = DXGI_FORMAT_NV12;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        }
         let (samples, rx) = mpsc::sync_channel(FRAME_QUEUE_CAPACITY);
         let queued = Arc::new(AtomicUsize::new(0));
         let worker_queue = queued.clone();
@@ -65,18 +87,20 @@ impl Encoder {
             .name("video-encoder".into())
             .spawn(move || {
                 unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-                let result = transcode(path, desc.Width, desc.Height, h264, rx, worker_queue).with_context(|| {
-                    let codec = if h264 { "H.264" } else { "HEVC" };
-                    format!(
-                        "Encoding {codec} at {}x{} with Media Foundation",
-                        desc.Width, desc.Height
-                    )
-                });
+                let result = transcode(path, desc.Width, desc.Height, h264, nv12, rx, worker_queue)
+                    .with_context(|| {
+                        let codec = if h264 { "H.264" } else { "HEVC" };
+                        format!(
+                            "Encoding {codec} at {}x{} with Media Foundation",
+                            desc.Width, desc.Height
+                        )
+                    });
                 unsafe { RoUninitialize() };
                 result
             })?;
         Ok(Self {
             desc,
+            converter,
             samples,
             queued,
             worker,
@@ -107,11 +131,15 @@ impl Encoder {
         let dxgi: IDXGISurface = texture.cast()?;
         let surface: IDirect3DSurface =
             unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi)? }.cast()?;
-        unsafe {
-            frame
-                .device_context()
-                .CopyResource(&texture, frame.as_raw_texture())
-        };
+        if let Some(converter) = &self.converter {
+            converter.convert(frame.as_raw_texture(), &texture)?;
+        } else {
+            unsafe {
+                frame
+                    .device_context()
+                    .CopyResource(&texture, frame.as_raw_texture())
+            };
+        }
         let sample = MediaStreamSample::CreateFromDirect3D11Surface(&surface, timestamp)?;
         self.queued.fetch_add(1, Ordering::Relaxed);
         if self.samples.try_send(sample).is_err() {
@@ -129,16 +157,135 @@ impl Encoder {
     }
 }
 
+struct VideoConverter {
+    device: ID3D11VideoDevice,
+    context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
+impl VideoConverter {
+    fn new(frame: &Frame<'_>, desc: &D3D11_TEXTURE2D_DESC) -> Result<Self> {
+        ensure!(
+            desc.Width % 2 == 0 && desc.Height % 2 == 0,
+            "NV12 requires even dimensions"
+        );
+        let device: ID3D11VideoDevice = frame.device().cast()?;
+        let context: ID3D11VideoContext = frame.device_context().cast()?;
+        let context1: ID3D11VideoContext1 = context.cast()?;
+        let rate = DXGI_RATIONAL {
+            Numerator: 120,
+            Denominator: 1,
+        };
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: desc.Width,
+            InputHeight: desc.Height,
+            OutputFrameRate: rate,
+            OutputWidth: desc.Width,
+            OutputHeight: desc.Height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let enumerator = unsafe { device.CreateVideoProcessorEnumerator(&content)? };
+        let processor = unsafe { device.CreateVideoProcessor(&enumerator, 0)? };
+        unsafe {
+            context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            context1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            context1.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+        }
+        let converter = Self {
+            device,
+            context,
+            enumerator,
+            processor,
+        };
+        let output_desc = D3D11_TEXTURE2D_DESC {
+            Format: DXGI_FORMAT_NV12,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..*desc
+        };
+        let mut output = None;
+        unsafe {
+            frame
+                .device()
+                .CreateTexture2D(&output_desc, None, Some(&mut output))?
+        };
+        converter.convert(
+            frame.as_raw_texture(),
+            &output.context("Allocating an NV12 surface")?,
+        )?;
+        Ok(converter)
+    }
+
+    fn convert(&self, input: &ID3D11Texture2D, output: &ID3D11Texture2D) -> Result<()> {
+        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut input_view = None;
+        let mut output_view = None;
+        unsafe {
+            self.device.CreateVideoProcessorInputView(
+                input,
+                &self.enumerator,
+                &input_desc,
+                Some(&mut input_view),
+            )?;
+            self.device.CreateVideoProcessorOutputView(
+                output,
+                &self.enumerator,
+                &output_desc,
+                Some(&mut output_view),
+            )?;
+        }
+        let output_view = output_view.context("Creating an NV12 output view")?;
+        // The stream descriptor borrows the input view for the duration of this blit.
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(input_view),
+            ..Default::default()
+        };
+        let result = unsafe {
+            let result = self.context.VideoProcessorBlt(
+                &self.processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result
+        };
+        result.context("Converting a captured frame to NV12")
+    }
+}
+
 fn transcode(
     path: PathBuf,
     width: u32,
     height: u32,
     h264: bool,
+    nv12: bool,
     samples: Receiver<MediaStreamSample>,
     queued: Arc<AtomicUsize>,
 ) -> Result<()> {
     let input = VideoEncodingProperties::CreateUncompressed(
-        &MediaEncodingSubtypes::Bgra8()?,
+        &if nv12 {
+            MediaEncodingSubtypes::Nv12()?
+        } else {
+            MediaEncodingSubtypes::Bgra8()?
+        },
         width,
         height,
     )?;
