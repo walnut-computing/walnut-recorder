@@ -8,6 +8,7 @@ mod video_encoder;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,6 +53,9 @@ enum Commands {
         /// Use H.264 when the HEVC encoder is unavailable.
         #[arg(long)]
         h264: bool,
+        /// Cap the average recording frame rate to reduce video capture and encoding load.
+        #[arg(long)]
+        max_fps: Option<NonZeroU32>,
     },
 }
 
@@ -118,6 +122,7 @@ pub fn run() -> Result<()> {
         dpi,
         note,
         h264,
+        max_fps,
     } = Cli::parse().command;
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _com = ComApartment::new()?;
@@ -138,7 +143,7 @@ pub fn run() -> Result<()> {
         "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()},
         "display": target.display(),
         "mouse": target::mouse_settings(dpi),
-        "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120},
+        "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120, "max_fps": max_fps},
         "game_settings": adapter.read_settings(),
         "note": note.as_ref().map(|value| json!({"source": "user", "value": value})),
     });
@@ -161,6 +166,7 @@ pub fn run() -> Result<()> {
             events.clone(),
             clock,
             h264,
+            max_fps,
         ),
         "video",
         &mut errors,
@@ -198,7 +204,7 @@ pub fn run() -> Result<()> {
         );
     }
     let mut audio_stop_reported = false;
-    let focused_ticks = input.run(&target, &events, &end, || {
+    let focused_ticks = input.run(&target, &events, &end, clock, || {
         if !setup_written || end.is_stopped() || writer.is_finished() {
             return true;
         }
@@ -266,12 +272,18 @@ pub fn run() -> Result<()> {
         video_qpc: None,
         audio_qpc: None,
     };
-    let (video_start, video_frames, video_dropped, resized) =
-        video.map_or((None, 0, 0, false), |video| {
+    let (video_start, video_frames, video_dropped, video_rate_limited, resized) =
+        video.map_or((None, 0, 0, 0, false), |video| {
             if report(video.finalized, "video", &mut errors).is_some() {
                 tracks.video_qpc = video.first_qpc.filter(|_| video.frames > 0);
             }
-            (video.first_qpc, video.frames, video.dropped, video.resized)
+            (
+                video.first_qpc,
+                video.frames,
+                video.dropped,
+                video.rate_limited,
+                video.resized,
+            )
         });
     let (audio_start, audio_frames) = audio.map_or((None, 0), |audio| {
         report(audio.captured, "audio", &mut errors);
@@ -288,6 +300,7 @@ pub fn run() -> Result<()> {
         "video_start_qpc": video_start, "audio_start_qpc": audio_start,
         "video_frames": video_frames, "audio_samples_per_channel": audio_frames,
         "video_frames_dropped": video_dropped, "queue_overflows": queue_overflows,
+        "video_frames_skipped_by_rate_limit": video_rate_limited,
         "etw_events_lost": etw_events_lost, "window_resized": resized,
         "stream_errors": errors, "mux_status": "pending",
         "mux_tracks": {"video": tracks.video_qpc.is_some(), "audio": tracks.audio_qpc.is_some()},

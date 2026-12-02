@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU32;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,8 +44,11 @@ pub struct Video {
     clock: Clock,
     encoder: Option<Encoder>,
     first_hns: Option<i64>,
+    max_fps: Option<NonZeroU32>,
+    next_frame_slot: u128,
     frames: u64,
     dropped: u64,
+    rate_limited: u64,
     size: (u32, u32),
     resized: bool,
 }
@@ -56,6 +60,7 @@ impl Video {
         events: Events,
         clock: Clock,
         h264: bool,
+        max_fps: Option<NonZeroU32>,
     ) -> Result<CaptureControl<Self, anyhow::Error>> {
         let item: GraphicsCaptureItemType = window.try_into().context("Opening capture item")?;
         let GraphicsCaptureItemType::Window((capture_item, window)) = item else {
@@ -70,8 +75,11 @@ impl Video {
             clock,
             encoder: Some(encoder),
             first_hns: None,
+            max_fps,
+            next_frame_slot: 0,
             frames: 0,
             dropped: 0,
+            rate_limited: 0,
             size,
             resized: false,
         };
@@ -110,6 +118,7 @@ impl Video {
             first_qpc: self.first_hns.map(|hns| self.clock.hns_to_qpc(hns as u64)),
             frames: self.frames,
             dropped: self.dropped,
+            rate_limited: self.rate_limited,
             resized: self.resized,
             finalized,
         }
@@ -120,6 +129,7 @@ pub struct VideoResult {
     pub first_qpc: Option<u64>,
     pub frames: u64,
     pub dropped: u64,
+    pub rate_limited: u64,
     pub resized: bool,
     pub finalized: Result<()>,
 }
@@ -152,6 +162,13 @@ impl GraphicsCaptureApiHandler for Video {
             return Ok(());
         }
         let pts = hns.saturating_sub(self.first_hns.unwrap_or(hns));
+        // Use slots on the source timeline so a 120 fps cap on a 144 Hz display
+        // doesn't skip every other frame as a minimum distance between frames would.
+        let slot = self.max_fps.map(|fps| frame_slot(pts, fps));
+        if slot.is_some_and(|slot| slot < self.next_frame_slot) {
+            self.rate_limited += 1;
+            return Ok(());
+        }
         if !self
             .encoder
             .as_mut()
@@ -162,6 +179,9 @@ impl GraphicsCaptureApiHandler for Video {
             return Ok(());
         }
         self.first_hns.get_or_insert(hns);
+        if let Some(slot) = slot {
+            self.next_frame_slot = slot + 1;
+        }
         events.send(
             capture_qpc,
             Event::Video {
@@ -174,6 +194,28 @@ impl GraphicsCaptureApiHandler for Video {
         );
         self.frames += 1;
         Ok(())
+    }
+}
+
+fn frame_slot(pts_100ns: i64, max_fps: NonZeroU32) -> u128 {
+    pts_100ns.max(0) as u128 * u128::from(max_fps.get()) / 10_000_000
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::frame_slot;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn frame_slots_preserve_the_requested_average_on_a_faster_display() {
+        for fps in [60, 120] {
+            let max_fps = NonZeroU32::new(fps).unwrap();
+            let mut slots: Vec<_> = (0..144)
+                .map(|frame| frame_slot(frame * 10_000_000 / 144, max_fps))
+                .collect();
+            slots.dedup();
+            assert_eq!(slots.len(), fps as usize);
+        }
     }
 }
 

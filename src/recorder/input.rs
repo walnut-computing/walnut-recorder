@@ -47,6 +47,7 @@ impl Input {
         target: &Target,
         events: &Events,
         end: &SessionEnd,
+        clock: Clock,
         mut done: impl FnMut() -> bool,
     ) -> u64 {
         let mut focused = None;
@@ -54,10 +55,23 @@ impl Input {
         let mut focus_tick = unsafe { GetTickCount() };
         let mut focused_ticks = 0;
         let mut msg = MSG::default();
-        while !done() && target.is_open() {
+        let control_interval = clock.hz.div_ceil(100);
+        let mut next_control_poll = 0;
+        loop {
             let pending = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
             let now = Clock::now();
-            if !events.includes(now) {
+            // Check worker and target health at the idle polling cadence even
+            // when a high-rate mouse keeps the input queue busy.
+            let finished = if now >= next_control_poll {
+                next_control_poll = now + control_interval;
+                done() || !target.is_open()
+            } else {
+                false
+            };
+            if finished || !events.includes(now) {
+                if pending {
+                    unsafe { DispatchMessageW(&msg) };
+                }
                 break;
             }
             let active = target.focused();
@@ -87,7 +101,10 @@ impl Input {
                 }
                 unsafe { DispatchMessageW(&msg) };
             } else {
-                unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                let wait_ms = ((next_control_poll - now) * 1_000).div_ceil(clock.hz) as u32;
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                };
             }
         }
         let end_qpc = end.stop();

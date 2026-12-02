@@ -169,14 +169,19 @@ def verify(session):
         if counts[topic] > 1 and (span := last_qpc[topic] - first_qpc[topic]) > 0:
             rate = (counts[topic] - 1) * frequency / span
             print(f"{name} {rate:.1f}/s ({counts[topic]} events)")
-            if topic == "/video/frame" and rate < 119.5:
-                print("Below the 120 fps capture target")
+            if topic == "/video/frame":
+                config = setup.get("video", {})
+                target = min(config.get("nominal_fps", 120), config.get("max_fps") or float("inf"))
+                if rate < target - 0.5:
+                    print(f"Below the {target:g} fps capture target")
     if not counts["/game/present"]:
         print("No DXGI/D3D9 Present events")
     if audio_discontinuities:
         errors.append(f"WASAPI discontinuities {audio_discontinuities}")
     if dropped := meta.get("video_frames_dropped", 0):
         print(f"Video frames dropped before encoding: {dropped}")
+    if skipped := meta.get("video_frames_skipped_by_rate_limit", 0):
+        print(f"Video frames skipped by frame-rate limit: {skipped}")
     print(f"Video frames {len(captured)}, audio blocks {counts['/audio/block']}")
     print(f"Input events {sum(count for topic, count in counts.items() if topic.startswith('/input/'))}")
     return errors

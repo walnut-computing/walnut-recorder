@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
@@ -38,6 +39,7 @@ const NOMINAL_FRAME_RATE: u32 = 120;
 pub struct Encoder {
     texture_desc: Option<D3D11_TEXTURE2D_DESC>,
     samples: SyncSender<MediaStreamSample>,
+    queued_frames: Arc<AtomicUsize>,
     worker: JoinHandle<Result<()>>,
 }
 
@@ -45,11 +47,13 @@ impl Encoder {
     pub fn start(size: (u32, u32), path: PathBuf, h264: bool) -> Result<Self> {
         let (samples, rx) = mpsc::sync_channel(FRAME_QUEUE_CAPACITY);
         let (ready, prepared) = mpsc::sync_channel(1);
+        let queued_frames = Arc::new(AtomicUsize::new(0));
+        let worker_queue = queued_frames.clone();
         let worker = thread::Builder::new()
             .name("video-encoder".into())
             .spawn(move || {
                 unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-                let result = transcode(path, size, h264, rx, ready.clone()).context(
+                let result = transcode(path, size, h264, rx, ready.clone(), worker_queue).context(
                     "Encoding video with Media Foundation. Try --h264 if HEVC is unavailable",
                 );
                 unsafe { RoUninitialize() };
@@ -59,6 +63,7 @@ impl Encoder {
         let encoder = Self {
             texture_desc: None,
             samples,
+            queued_frames,
             worker,
         };
         match prepared.recv_timeout(Duration::from_secs(10)) {
@@ -82,6 +87,11 @@ impl Encoder {
             !self.is_finished(),
             "The video encoder stopped receiving frames"
         );
+        // The capture callback is the only sender, so the queue can only
+        // shrink while it prepares a sample.
+        if self.queued_frames.load(Ordering::Relaxed) >= FRAME_QUEUE_CAPACITY {
+            return Ok(false);
+        }
         if self.texture_desc.is_none() {
             let multithread: ID3D11Multithread = frame.device_context().cast()?;
             let _ = unsafe { multithread.SetMultithreadProtected(true) };
@@ -112,10 +122,15 @@ impl Encoder {
                 .device_context()
                 .CopyResource(&texture, frame.as_raw_texture())
         };
-        match self.samples.try_send(sample) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(anyhow!("The video encoder disconnected")),
+        // Publish the count before the receiver can take this sample.
+        self.queued_frames.fetch_add(1, Ordering::Relaxed);
+        let Err(error) = self.samples.try_send(sample) else {
+            return Ok(true);
+        };
+        self.queued_frames.fetch_sub(1, Ordering::Relaxed);
+        match error {
+            TrySendError::Full(_) => Ok(false),
+            TrySendError::Disconnected(_) => Err(anyhow!("The video encoder disconnected")),
         }
     }
 
@@ -133,6 +148,7 @@ fn transcode(
     h264: bool,
     samples: Receiver<MediaStreamSample>,
     ready: SyncSender<bool>,
+    queued_frames: Arc<AtomicUsize>,
 ) -> Result<()> {
     let input = VideoEncodingProperties::CreateUncompressed(
         &MediaEncodingSubtypes::Bgra8()?,
@@ -143,7 +159,9 @@ fn transcode(
     input.FrameRate()?.SetNumerator(NOMINAL_FRAME_RATE)?;
     input.FrameRate()?.SetDenominator(1)?;
     let stream = MediaStreamSource::CreateFromDescriptor(&VideoStreamDescriptor::Create(&input)?)?;
-    stream.SetBufferTime(Duration::from_millis(30).into())?;
+    // Serve live frames on demand. The bounded capture queue absorbs short stalls
+    // without asking Media Foundation to prefetch and retain extra GPU surfaces.
+    stream.SetBufferTime(Duration::ZERO.into())?;
     stream.Starting(&TypedEventHandler::<
         MediaStreamSource,
         MediaStreamSourceStartingEventArgs,
@@ -166,10 +184,14 @@ fn transcode(
         let completion = deferral.clone();
         let samples = samples.clone();
         let source = stream.clone();
+        let queued_frames = queued_frames.clone();
         // Defer the request while waiting for capture to produce another frame.
         let scheduled = ThreadPool::RunAsync(&WorkItemHandler::new(move |_| {
             let rx = samples.lock().unwrap_or_else(|err| err.into_inner());
             let sample = rx.recv().ok();
+            if sample.is_some() {
+                queued_frames.fetch_sub(1, Ordering::Relaxed);
+            }
             let sent = request.SetSample(sample.as_ref());
             drop(rx);
             let completed = completion.Complete();

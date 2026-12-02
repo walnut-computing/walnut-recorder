@@ -170,6 +170,7 @@ impl Events {
         let writer_end = end.clone();
         let thread = thread::spawn(move || {
             let mut channels = BTreeMap::new();
+            let mut data = Vec::new();
             let mut write = |writer: &mut mcap::Writer<_>, record: Record| -> Result<()> {
                 let topic = record.event.topic();
                 let channel_id = match channels.get(topic) {
@@ -181,6 +182,8 @@ impl Events {
                     }
                 };
                 let time = clock.unix_ns(record.t_qpc);
+                data.clear();
+                serde_json::to_writer(&mut data, &record)?;
                 writer.write_to_known_channel(
                     &MessageHeader {
                         channel_id,
@@ -188,7 +191,7 @@ impl Events {
                         log_time: time,
                         publish_time: time,
                     },
-                    &serde_json::to_vec(&record)?,
+                    &data,
                 )?;
                 Ok(())
             };
