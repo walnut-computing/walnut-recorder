@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
@@ -22,7 +21,7 @@ use windows::Win32::UI::HiDpi::{
 };
 
 use adapter::{GameAdapter, GenericAdapter};
-use events::{Event, Events};
+use events::{Event, Events, SessionEnd};
 use input::Input;
 use media::{MediaTracks, Video};
 use present::PresentTrace;
@@ -145,11 +144,13 @@ pub fn run() -> Result<()> {
     });
     write_json(&session.join("setup.json"), &setup)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = stop.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    let end = Arc::new(SessionEnd::default());
+    let signal = end.clone();
+    ctrlc::set_handler(move || {
+        signal.stop();
+    })?;
     let input = Input::register().context("Registering keyboard and mouse Raw Input")?;
-    let (events, writer) = Events::start(&session.join("events_000.mcap"), clock)?;
+    let (events, writer) = Events::start(&session.join("events_000.mcap"), clock, end.clone())?;
     let video_path = session.join("video.mp4");
     let audio_path = session.join("audio.wav");
     let mut errors = BTreeMap::new();
@@ -166,7 +167,7 @@ pub fn run() -> Result<()> {
     );
     let video_callback = video.as_ref().map(|video| video.callback());
     let audio = report(
-        media::start_audio(audio_path.clone(), events.clone(), clock, stop.clone())
+        media::start_audio(audio_path.clone(), events.clone(), clock, end.clone())
             .context("Starting WASAPI loopback"),
         "audio",
         &mut errors,
@@ -197,31 +198,33 @@ pub fn run() -> Result<()> {
         );
     }
     let mut audio_stop_reported = false;
-    let focused_ticks = input.run(&target, &events, || {
+    let focused_ticks = input.run(&target, &events, &end, || {
+        if !setup_written || end.is_stopped() || writer.is_finished() {
+            return true;
+        }
         let now = Clock::now();
         if let Some(data) = adapter.poll(now) {
             events.send(now, Event::Game { data });
         }
         let audio_stopped = audio.as_ref().is_none_or(|audio| audio.is_finished());
-        if audio.is_some() && audio_stopped && video.is_some() && !audio_stop_reported {
-            eprintln!("Audio capture ended. Video capture continues.");
-            audio_stop_reported = true;
-        }
         let video_stopped = video.as_ref().is_some_and(|video| video.is_finished())
             || video_callback
                 .as_ref()
                 .and_then(|callback| callback.try_lock())
                 .is_some_and(|video| video.encoder_finished());
-        !setup_written
-            || stop.load(Ordering::Relaxed)
-            || writer.is_finished()
-            || video_stopped
-            || (video.is_none() && audio_stopped)
+        if video_stopped || (video.is_none() && audio_stopped) || end.is_stopped() {
+            return true;
+        }
+        if audio.is_some() && audio_stopped && video.is_some() && !audio_stop_reported {
+            eprintln!("Audio capture ended. Video capture continues.");
+            audio_stop_reported = true;
+        }
+        false
     });
-    let end_qpc = Clock::now();
-    stop.store(true, Ordering::Relaxed);
+    let end_qpc = end.stop();
     drop(input);
 
+    let etw = present.map(PresentTrace::finish).transpose();
     let video = video.zip(video_callback).map(|(video, callback)| {
         let capture = if video.is_finished() {
             video.wait()
@@ -245,7 +248,6 @@ pub fn run() -> Result<()> {
             &mut errors,
         )
     });
-    let etw = present.map(PresentTrace::finish).transpose();
     drop(events);
     let queue_overflows = report(
         writer

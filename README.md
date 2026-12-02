@@ -27,7 +27,7 @@ python tools/verify.py $session.FullName
 
 검증기는 토픽별 QPC 순서, 이벤트 큐 손실, 영상 프레임과 MKV 패킷의 시간, 오디오 형식·길이·끊김을 검사합니다. 캡처 FPS와 DXGI/D3D9 Present 호출 빈도를 별도로 출력합니다.
 
-오디오 장치가 녹화 도중 끊기면 영상 녹화는 계속됩니다. 종료 시 정상적으로 닫힌 트랙을 MKV에 담고, `meta.json`에 스트림별 오류와 시작 QPC를 기록합니다. MKV 생성에 실패하면 중간 파일과 `meta.json`을 보존합니다. 인코더에 빈 텍스처 슬롯이 없어 건너뛴 영상 프레임 수는 `video_frames_dropped`에 기록합니다.
+오디오 장치가 녹화 도중 끊기면 영상 녹화는 계속됩니다. 종료 시 정상적으로 닫힌 트랙을 MKV에 담고, `meta.json`에 스트림별 오류와 시작 QPC를 기록합니다. MKV 생성에 실패하면 중간 파일과 `meta.json`을 보존합니다. 인코더 대기열이 가득 차서 건너뛴 영상 프레임 수는 `video_frames_dropped`에 기록합니다.
 
 ## 첫 버전의 범위
 

@@ -176,7 +176,7 @@ def verify(session):
     if audio_discontinuities:
         errors.append(f"WASAPI discontinuities {audio_discontinuities}")
     if dropped := meta.get("video_frames_dropped", 0):
-        print(f"Video frames dropped because encoder slots were full {dropped}")
+        print(f"Video frames dropped before encoding: {dropped}")
     print(f"Video frames {len(captured)}, audio blocks {counts['/audio/block']}")
     print(f"Input events {sum(count for topic, count in counts.items() if topic.startswith('/input/'))}")
     return errors

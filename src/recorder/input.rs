@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::Clock;
-use super::events::{Event, Events};
+use super::events::{Event, Events, SessionEnd};
 use super::target::Target;
 
 pub struct Input(HWND);
@@ -42,7 +42,13 @@ impl Input {
         Ok(window)
     }
 
-    pub fn run(&self, target: &Target, events: &Events, mut done: impl FnMut() -> bool) -> u64 {
+    pub fn run(
+        &self,
+        target: &Target,
+        events: &Events,
+        end: &SessionEnd,
+        mut done: impl FnMut() -> bool,
+    ) -> u64 {
         let mut focused = None;
         let mut focus_start = Clock::now();
         let mut focus_tick = unsafe { GetTickCount() };
@@ -51,6 +57,9 @@ impl Input {
         while !done() && target.is_open() {
             let pending = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
             let now = Clock::now();
+            if !events.includes(now) {
+                break;
+            }
             let active = target.focused();
             if focused != Some(active) {
                 if focused == Some(true) {
@@ -81,11 +90,11 @@ impl Input {
                 unsafe { MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
             }
         }
+        let end_qpc = end.stop();
         if focused == Some(true) {
-            let now = Clock::now();
-            focused_ticks += now - focus_start;
+            focused_ticks += end_qpc - focus_start;
             events.send(
-                now,
+                end_qpc,
                 Event::Focus {
                     focused: false,
                     rect: target.rect(),

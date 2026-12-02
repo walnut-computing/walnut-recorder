@@ -4,7 +4,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -14,6 +13,7 @@ use wasapi::{
     BufferFlags, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 use windows::Foundation::TimeSpan;
+use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows_capture::capture::{
     CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler,
 };
@@ -22,16 +22,25 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::settings::*;
 use windows_capture::window::Window;
 
-use super::events::{Event, Events};
+use super::events::{Event, Events, SessionEnd};
 use super::video_encoder::Encoder;
 use super::{Clock, ComApartment};
 use crate::audio_timeline::align_packet;
 
+struct WindowCaptureItem {
+    item: GraphicsCaptureItem,
+    window: Window,
+}
+
+impl From<WindowCaptureItem> for GraphicsCaptureItemType {
+    fn from(item: WindowCaptureItem) -> Self {
+        Self::Window((item.item, item.window))
+    }
+}
+
 pub struct Video {
-    path: PathBuf,
     events: Option<Events>,
     clock: Clock,
-    h264: bool,
     encoder: Option<Encoder>,
     first_hns: Option<i64>,
     frames: u64,
@@ -48,20 +57,29 @@ impl Video {
         clock: Clock,
         h264: bool,
     ) -> Result<CaptureControl<Self, anyhow::Error>> {
+        let item: GraphicsCaptureItemType = window.try_into().context("Opening capture item")?;
+        let GraphicsCaptureItemType::Window((capture_item, window)) = item else {
+            unreachable!("converting a Window yields a window capture item");
+        };
+        let size = capture_item.Size().context("Reading capture item size")?;
+        ensure!(size.Width > 0 && size.Height > 0, "Capture item has no size");
+        let size = (size.Width as u32, size.Height as u32);
+        let encoder = Encoder::start(size, path, h264).context("Preparing video encoder")?;
         let capture = Self {
-            path,
             events: Some(events),
             clock,
-            h264,
-            encoder: None,
+            encoder: Some(encoder),
             first_hns: None,
             frames: 0,
             dropped: 0,
-            size: (0, 0),
+            size,
             resized: false,
         };
         let settings = Settings::new(
-            window,
+            WindowCaptureItem {
+                item: capture_item,
+                window,
+            },
             CursorCaptureSettings::Default,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
@@ -83,7 +101,11 @@ impl Video {
             .encoder
             .take()
             .context("No video frames were captured")
-            .and_then(Encoder::finish);
+            .and_then(Encoder::finish)
+            .and_then(|()| {
+                ensure!(self.frames > 0, "No video frames were captured");
+                Ok(())
+            });
         VideoResult {
             first_qpc: self.first_hns.map(|hns| self.clock.hns_to_qpc(hns as u64)),
             frames: self.frames,
@@ -120,14 +142,10 @@ impl GraphicsCaptureApiHandler for Video {
         };
         let hns = frame.timestamp()?.Duration;
         let capture_qpc = self.clock.hns_to_qpc(hns as u64);
-        if capture_qpc < self.clock.start_qpc {
+        if capture_qpc < self.clock.start_qpc || !events.includes(capture_qpc) {
             return Ok(());
         }
         let size = (frame.width(), frame.height());
-        if self.encoder.is_none() {
-            self.size = size;
-            self.encoder = Some(Encoder::start(frame, self.path.clone(), self.h264)?);
-        }
         if size != self.size {
             self.resized = true;
             control.stop();
@@ -136,7 +154,7 @@ impl GraphicsCaptureApiHandler for Video {
         let pts = hns.saturating_sub(self.first_hns.unwrap_or(hns));
         if !self
             .encoder
-            .as_ref()
+            .as_mut()
             .unwrap()
             .enqueue(frame, TimeSpan { Duration: pts })?
         {
@@ -170,12 +188,12 @@ pub fn start_audio(
     path: PathBuf,
     events: Events,
     clock: Clock,
-    stop: Arc<AtomicBool>,
+    end: Arc<SessionEnd>,
 ) -> Result<(Value, JoinHandle<Result<AudioResult>>)> {
     let (tx, rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let _com = ComApartment::new()?;
-        capture_audio(&path, &events, clock, &stop, tx)
+        capture_audio(&path, &events, clock, &end, tx)
     });
     match rx.recv() {
         Ok(setup) => Ok((setup, worker)),
@@ -192,7 +210,7 @@ fn capture_audio(
     path: &Path,
     events: &Events,
     clock: Clock,
-    stop: &AtomicBool,
+    end: &SessionEnd,
     ready: SyncSender<Value>,
 ) -> Result<AudioResult> {
     let enumerator = DeviceEnumerator::new()?;
@@ -213,6 +231,7 @@ fn capture_audio(
     let reader = client.get_audiocaptureclient()?;
     let stride = format.get_blockalign() as usize;
     let sample_rate = u64::from(format.get_samplespersec());
+    let device_period_qpc = clock.hns_to_qpc(period.max(0) as u64);
     let mut buffer = vec![0; client.get_buffer_size()? as usize * stride];
     let mut wav = Wav::create(path, &format)?;
     client.start_stream()?;
@@ -223,13 +242,14 @@ fn capture_audio(
     }))?;
 
     let mut first = None;
+    let mut seen_packet = false;
     let captured = (|| -> Result<()> {
-        while !stop.load(Ordering::Relaxed) {
+        while !end.is_stopped() {
             match wake.wait_for_event(50) {
                 Ok(()) | Err(WasapiError::EventTimeout) => {}
                 Err(error) => return Err(error.into()),
             }
-            while reader.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Relaxed) {
+            while !end.is_stopped() && reader.get_next_packet_size()?.unwrap_or(0) > 0 {
                 let (samples, info) = reader.read_from_device(&mut buffer)?;
                 if samples == 0 {
                     break;
@@ -240,11 +260,22 @@ fn capture_audio(
                     data_discontinuity,
                     timestamp_error,
                 } = info.flags;
+                // A startup flag has no previous packet to compare with.
+                let discontinuity = seen_packet && data_discontinuity;
+                seen_packet = true;
+                // A loopback packet can arrive before the render timestamp reported for it.
+                let packet_qpc = (u128::from(samples) * u128::from(clock.hz))
+                    .div_ceil(u128::from(sample_rate)) as u64;
+                let max_timestamp_lead = packet_qpc.saturating_add(device_period_qpc);
                 let qpc = (!timestamp_error && info.timestamp > 0)
                     .then(|| clock.hns_to_qpc(info.timestamp))
-                    .filter(|&qpc| qpc <= received.saturating_add(clock.hz / 100));
+                    .filter(|&qpc| qpc <= received.saturating_add(max_timestamp_lead));
                 if qpc.is_some_and(|qpc| qpc < clock.start_qpc) {
                     continue;
+                }
+                let event_qpc = qpc.unwrap_or(received);
+                if !events.includes(event_qpc) {
+                    break;
                 }
                 first = first.or(qpc);
                 let mut output_sample_offset = None;
@@ -266,7 +297,7 @@ fn capture_audio(
                     }
                 }
                 events.send(
-                    qpc.unwrap_or(received),
+                    event_qpc,
                     Event::Audio {
                         first_sample_qpc: qpc,
                         samples,
@@ -274,7 +305,7 @@ fn capture_audio(
                         skipped_samples,
                         device_position: info.index,
                         silent,
-                        discontinuity: data_discontinuity,
+                        discontinuity,
                         timestamp_error: qpc.is_none(),
                     },
                 );
