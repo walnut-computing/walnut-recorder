@@ -17,6 +17,21 @@ cargo build --release --locked
 
 세션 폴더에는 환경 스냅샷 `setup.json`, 종료 요약 `meta.json`, `recording_000.mkv`, `events_000.mcap`이 생깁니다. 입력을 수신할 때 대상 창이 포그라운드인지 확인합니다. 동시 입력을 복원할 때는 `/system/focus` 상실 시 눌린 키·버튼 상태를 초기화합니다. 오디오는 기본 재생 장치에서 나오는 시스템 믹스이며 채널 수와 샘플레이트를 유지합니다. FLAC 저장 시 부동소수점 샘플은 정수로 변환합니다. ETW를 시작할 수 없으면 메시지를 출력하고 나머지 스트림을 계속 기록합니다.
 
+## 네이버 클라우드 서버에 업로드
+
+업로드 전용 Ubuntu 24.04 서버에서 `sudo bash deploy/ncp/setup-upload.sh PUBLIC_IP`를 실행합니다. 새 서버의 ACG에 HTTPS용 TCP 443을 허용합니다. Caddy가 HTTPS 인증서를 발급·갱신하고, SeaweedFS가 서버의 `/var/lib/walnut-upload`에 `walnut-recordings` 버킷을 저장합니다. 별도 저장 볼륨을 사용하는 서버에서는 설치 전에 이 경로에 볼륨을 마운트합니다.
+
+녹화 PC의 `PATH`에 [rclone](https://rclone.org/s3/)을 설치합니다. `rclone config`에서 이름 `walnut-ncp`, 유형 `s3`, 공급자 `SeaweedFS`, 엔드포인트 `https://PUBLIC_IP`를 설정합니다. 관리자가 서버의 `/etc/walnut-upload/s3.json`에서 발급한 `accessKey`와 `secretKey`를 녹화 PC의 rclone 설정에 입력합니다. 업로드 키의 권한은 녹화 파일 쓰기로 제한됩니다.
+
+```powershell
+.\target\release\walnut-recorder.exe record --exe Game.exe --out D:\rec --upload-to walnut-ncp:walnut-recordings
+.\target\release\walnut-recorder.exe upload --session D:\rec\session_123 --upload-to walnut-ncp:walnut-recordings
+```
+
+`record`는 로컬 세션 저장을 마친 뒤 백그라운드 업로더를 시작하고 종료합니다. 큰 MKV는 32MiB 단위로 나누어 HTTPS 요청을 최대 8개 병렬로 보냅니다. 서버에서 `meta.json`이 보이면 세션 파일 4개가 모두 도착한 것입니다. `upload.log`에서 전송 속도와 결과를 확인할 수 있습니다. 실패한 경우 두 번째 명령으로 같은 세션 경로에 파일을 다시 전송할 수 있습니다. 로컬 파일은 보존됩니다.
+
+회선이 불안정하면 PowerShell에서 `$env:RCLONE_BWLIMIT = '2M'`처럼 회선에 맞는 상한을 설정한 뒤 녹화 또는 재전송을 실행할 수 있습니다.
+
 ## 검증
 
 Python 3.8 이상과 `PATH`상의 `ffprobe`가 필요합니다.

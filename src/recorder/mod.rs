@@ -5,6 +5,7 @@ mod media;
 mod nv12_encoder;
 mod present;
 mod target;
+mod upload;
 mod video_encoder;
 
 use std::collections::BTreeMap;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -28,6 +29,7 @@ use input::Input;
 use media::{MediaTracks, Video};
 use present::PresentTrace;
 use target::Target;
+use upload::UploadDestination;
 
 #[derive(Parser)]
 #[command(
@@ -42,22 +44,35 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Start recording an already running game.
-    Record {
+    Record(RecordArgs),
+    /// Upload a previously finalized session and wait for the result.
+    Upload {
         #[arg(long)]
-        exe: String,
-        #[arg(long, default_value = "recordings")]
-        out: PathBuf,
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        dpi: Option<u32>,
-        #[arg(long)]
-        note: Option<String>,
-        /// Use H.264 when the HEVC encoder is unavailable.
-        #[arg(long)]
-        h264: bool,
-        /// Cap the average recording frame rate to reduce video capture and encoding load.
-        #[arg(long)]
-        max_fps: Option<NonZeroU32>,
+        session: PathBuf,
+        #[arg(long, value_name = "REMOTE:PATH")]
+        upload_to: UploadDestination,
     },
+}
+
+#[derive(Args)]
+struct RecordArgs {
+    #[arg(long)]
+    exe: String,
+    #[arg(long, default_value = "recordings")]
+    out: PathBuf,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    dpi: Option<u32>,
+    #[arg(long)]
+    note: Option<String>,
+    /// Use H.264 when the HEVC encoder is unavailable.
+    #[arg(long)]
+    h264: bool,
+    /// Cap the average recording frame rate to reduce video capture and encoding load.
+    #[arg(long)]
+    max_fps: Option<NonZeroU32>,
+    /// Send the finalized session to an HTTPS S3 upload server in the background.
+    #[arg(long, value_name = "REMOTE:PATH")]
+    upload_to: Option<UploadDestination>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,14 +132,22 @@ impl Clock {
 }
 
 pub fn run() -> Result<()> {
-    let Commands::Record {
+    match Cli::parse().command {
+        Commands::Record(args) => record(args),
+        Commands::Upload { session, upload_to } => upload::upload_session(&session, &upload_to),
+    }
+}
+
+fn record(args: RecordArgs) -> Result<()> {
+    let RecordArgs {
         exe,
         out,
         dpi,
         note,
         h264,
         max_fps,
-    } = Cli::parse().command;
+        upload_to,
+    } = args;
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _com = ComApartment::new()?;
     let target = Target::find(&exe)?;
@@ -338,6 +361,12 @@ pub fn run() -> Result<()> {
         "Recording was incomplete. See {}",
         meta_path.display()
     );
+    if let Some(destination) = upload_to {
+        match upload::start_background(&session, &destination) {
+            Ok(log) => println!("Upload started in the background. See {}", log.display()),
+            Err(error) => eprintln!("Could not start upload: {error:#}"),
+        }
+    }
     Ok(())
 }
 
