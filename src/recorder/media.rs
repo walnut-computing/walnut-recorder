@@ -14,7 +14,6 @@ use wasapi::{
     BufferFlags, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 use windows::Foundation::TimeSpan;
-use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows_capture::capture::{
     CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler,
 };
@@ -27,24 +26,12 @@ use super::events::{Event, Events, SessionEnd};
 use super::{Clock, ComApartment, nv12_encoder, video_encoder};
 use crate::audio_timeline::align_packet;
 
-struct WindowCaptureItem {
-    item: GraphicsCaptureItem,
-    window: Window,
-}
-
-impl From<WindowCaptureItem> for GraphicsCaptureItemType {
-    fn from(item: WindowCaptureItem) -> Self {
-        Self::Window((item.item, item.window))
-    }
-}
-
 pub struct VideoSettings {
     path: PathBuf,
     events: Events,
     clock: Clock,
     h264: bool,
     max_fps: Option<NonZeroU32>,
-    size: (u32, u32),
 }
 
 enum Encoder {
@@ -53,6 +40,33 @@ enum Encoder {
 }
 
 impl Encoder {
+    fn start(frame: &Frame<'_>, path: PathBuf, h264: bool) -> Result<Self> {
+        let size = (frame.width(), frame.height());
+        match nv12_encoder::Encoder::start(
+            frame.device(),
+            frame.device_context(),
+            size,
+            path.clone(),
+            h264,
+        ) {
+            Ok(encoder) => Ok(Self::Nv12(encoder)),
+            // A timed-out worker may still be opening the same output file.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                eprintln!("Direct NV12 encoding unavailable; using buffered encoding: {error:#}");
+                video_encoder::Encoder::start(size, path, h264)
+                    .map(Self::Buffered)
+                    .context("Preparing buffered video encoder")
+            }
+        }
+    }
+
     fn is_finished(&self) -> bool {
         match self {
             Self::Nv12(encoder) => encoder.is_finished(),
@@ -76,16 +90,17 @@ impl Encoder {
 }
 
 pub struct Video {
+    path: PathBuf,
     events: Option<Events>,
     clock: Clock,
-    encoder: Option<Encoder>,
+    h264: bool,
+    encoder: Option<((u32, u32), Encoder)>,
     first_hns: Option<i64>,
     max_fps: Option<NonZeroU32>,
     next_frame_slot: u128,
     frames: u64,
     dropped: u64,
     rate_limited: u64,
-    size: (u32, u32),
     resized: bool,
 }
 
@@ -98,26 +113,15 @@ impl Video {
         h264: bool,
         max_fps: Option<NonZeroU32>,
     ) -> Result<CaptureControl<Self, anyhow::Error>> {
-        let item: GraphicsCaptureItemType = window.try_into().context("Opening capture item")?;
-        let GraphicsCaptureItemType::Window((capture_item, window)) = item else {
-            unreachable!("converting a Window yields a window capture item");
-        };
-        let size = capture_item.Size().context("Reading capture item size")?;
-        ensure!(size.Width > 0 && size.Height > 0, "Capture item has no size");
-        let size = (size.Width as u32, size.Height as u32);
         let capture = VideoSettings {
             path,
             events,
             clock,
             h264,
             max_fps,
-            size,
         };
         let settings = Settings::new(
-            WindowCaptureItem {
-                item: capture_item,
-                window,
-            },
+            window,
             CursorCaptureSettings::Default,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
@@ -130,7 +134,7 @@ impl Video {
     }
 
     pub fn encoder_finished(&self) -> bool {
-        self.encoder.as_ref().is_some_and(Encoder::is_finished)
+        self.encoder.as_ref().is_some_and(|(_, encoder)| encoder.is_finished())
     }
 
     pub fn finish(&mut self) -> VideoResult {
@@ -139,7 +143,7 @@ impl Video {
             .encoder
             .take()
             .context("No video frames were captured")
-            .and_then(Encoder::finish)
+            .and_then(|(_, encoder)| encoder.finish())
             .and_then(|()| {
                 ensure!(self.frames > 0, "No video frames were captured");
                 Ok(())
@@ -175,42 +179,19 @@ impl GraphicsCaptureApiHandler for Video {
             clock,
             h264,
             max_fps,
-            size,
         } = ctx.flags;
-        let encoder = match nv12_encoder::Encoder::start(
-            &ctx.device,
-            &ctx.device_context,
-            size,
-            path.clone(),
-            h264,
-        ) {
-            Ok(encoder) => Encoder::Nv12(encoder),
-            // A timed-out worker may still be opening the same output file.
-            Err(error)
-                if error.downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut) =>
-            {
-                return Err(error);
-            }
-            Err(error) => {
-                eprintln!("Direct NV12 encoding unavailable; using buffered encoding: {error:#}");
-                Encoder::Buffered(
-                    video_encoder::Encoder::start(size, path, h264)
-                        .context("Preparing buffered video encoder")?,
-                )
-            }
-        };
         Ok(Self {
+            path,
             events: Some(events),
             clock,
-            encoder: Some(encoder),
+            h264,
+            encoder: None,
             first_hns: None,
             max_fps,
             next_frame_slot: 0,
             frames: 0,
             dropped: 0,
             rate_limited: 0,
-            size,
             resized: false,
         })
     }
@@ -229,10 +210,20 @@ impl GraphicsCaptureApiHandler for Video {
             return Ok(());
         }
         let size = (frame.width(), frame.height());
-        if size != self.size {
-            self.resized = true;
-            control.stop();
-            return Ok(());
+        match self.encoder.as_ref() {
+            None => {
+                // Windows can report window bounds before capture that differ from
+                // the dimensions of the first frame delivered by the capture pool.
+                let encoder = Encoder::start(frame, self.path.clone(), self.h264)
+                    .context("Preparing video encoder for the first captured frame")?;
+                self.encoder = Some((size, encoder));
+            }
+            Some((initial_size, _)) if size != *initial_size => {
+                self.resized = true;
+                control.stop();
+                return Ok(());
+            }
+            Some(_) => {}
         }
         let pts = hns.saturating_sub(self.first_hns.unwrap_or(hns));
         // Use slots on the source timeline so a 120 fps cap on a 144 Hz display
@@ -242,12 +233,8 @@ impl GraphicsCaptureApiHandler for Video {
             self.rate_limited += 1;
             return Ok(());
         }
-        if !self
-            .encoder
-            .as_mut()
-            .unwrap()
-            .enqueue(frame, pts)?
-        {
+        let (_, encoder) = self.encoder.as_mut().unwrap();
+        if !encoder.enqueue(frame, pts)? {
             self.dropped += 1;
             return Ok(());
         }
