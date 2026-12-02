@@ -62,6 +62,9 @@ struct RecordArgs {
     out: PathBuf,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     dpi: Option<u32>,
+    /// Save the in-game Overwatch mouse sensitivity entered by the user.
+    #[arg(long, value_name = "VALUE")]
+    overwatch_sensitivity: Option<f64>,
     #[arg(long)]
     note: Option<String>,
     /// Use H.264 when the HEVC encoder is unavailable.
@@ -143,6 +146,7 @@ fn record(args: RecordArgs) -> Result<()> {
         exe,
         out,
         dpi,
+        overwatch_sensitivity,
         note,
         h264,
         max_fps,
@@ -152,6 +156,20 @@ fn record(args: RecordArgs) -> Result<()> {
     let _com = ComApartment::new()?;
     let target = Target::find(&exe)?;
     let mut adapter = game_adapters::for_executable(&target.path);
+    let mut game_settings = adapter.read_settings();
+    if let Some(sensitivity) = overwatch_sensitivity {
+        ensure!(
+            adapter.id() == "overwatch",
+            "--overwatch-sensitivity requires Overwatch.exe"
+        );
+        ensure!(
+            sensitivity.is_finite() && sensitivity > 0.0,
+            "--overwatch-sensitivity must be a finite positive number"
+        );
+        let settings = game_settings.get_or_insert_with(|| json!({}));
+        settings["mouse_sensitivity"] = json!(sensitivity);
+        settings["mouse_sensitivity_source"] = json!("user");
+    }
     media::check_ffmpeg()?;
     let clock = Clock::new()?;
     fs::create_dir_all(&out)?;
@@ -164,7 +182,7 @@ fn record(args: RecordArgs) -> Result<()> {
         "display": target.display(),
         "mouse": target::mouse_settings(dpi),
         "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120, "max_fps": max_fps},
-        "game_settings": adapter.read_settings(),
+        "game_settings": game_settings,
         "note": note.as_ref().map(|value| json!({"source": "user", "value": value})),
     });
     write_json(&session.join("setup.json"), &setup)?;

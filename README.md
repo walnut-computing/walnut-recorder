@@ -19,6 +19,8 @@ cargo build --release --locked
 
 ### 오버워치 설정
 
+게임 내 마우스 감도를 기록하려면 실제 설정값을 `--overwatch-sensitivity 4.5`처럼 지정합니다. 값은 `setup.json`의 `game_settings.mouse_sensitivity`에 숫자로 저장됩니다.
+
 `record --exe Overwatch.exe`는 Windows 문서 폴더의 `Overwatch\Settings\Settings_v0.ini`를 녹화 시작 시 읽습니다. 파일에 있는 FOV, 해상도·주사율 설정, FPS 제한, 렌더 스케일, HUD 여백, GPU 정보, 오디오 옵션을 `setup.json`의 `game_settings`에 저장합니다. 가로·세로 크기가 모두 있으면 해당 모드의 화면비도 계산합니다. 실제 디스플레이 모드와 오디오 채널은 `setup.json`의 `display`와 `audio`에서 확인할 수 있습니다. 설정 파일을 읽을 수 없으면 `game_settings`를 `null`로 저장하고 녹화를 계속합니다.
 
 ## 네이버 클라우드 서버에 업로드
