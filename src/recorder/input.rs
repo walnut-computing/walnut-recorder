@@ -43,13 +43,13 @@ impl Input {
     }
 
     pub fn run(
-        &self,
-        target: &Target,
+        input: Option<(&Self, &Target)>,
         events: &Events,
         end: &SessionEnd,
         clock: Clock,
         mut done: impl FnMut() -> bool,
     ) -> u64 {
+        let target = input.map(|(_, target)| target);
         let mut focused = None;
         let mut focus_start = Clock::now();
         let mut focus_tick = unsafe { GetTickCount() };
@@ -64,7 +64,7 @@ impl Input {
             // when a high-rate mouse keeps the input queue busy.
             let finished = if now >= next_control_poll {
                 next_control_poll = now + control_interval;
-                done() || !target.is_open()
+                done() || target.is_some_and(|target| !target.is_open())
             } else {
                 false
             };
@@ -74,8 +74,10 @@ impl Input {
                 }
                 break;
             }
-            let active = target.focused();
-            if focused != Some(active) {
+            let active = target.is_some_and(Target::focused);
+            if let Some(target) = target
+                && focused != Some(active)
+            {
                 if focused == Some(true) {
                     focused_ticks += now - focus_start;
                 }
@@ -92,9 +94,9 @@ impl Input {
             }
             if pending {
                 // Drop queued messages older than (or indistinguishable from) focus acquisition.
-                if msg.hwnd == self.0
+                if active
                     && msg.message == WM_INPUT
-                    && active
+                    && input.is_some_and(|(input, _)| msg.hwnd == input.0)
                     && (msg.time.wrapping_sub(focus_tick) as i32) > 0
                 {
                     read_packet(events, now, HRAWINPUT(msg.lParam.0 as _));
@@ -108,7 +110,9 @@ impl Input {
             }
         }
         let end_qpc = end.stop();
-        if focused == Some(true) {
+        if let Some(target) = target
+            && focused == Some(true)
+        {
             focused_ticks += end_qpc - focus_start;
             events.send(
                 end_qpc,

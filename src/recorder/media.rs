@@ -19,12 +19,29 @@ use windows_capture::capture::{
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::monitor::Monitor;
 use windows_capture::settings::*;
 use windows_capture::window::Window;
 
 use super::events::{Event, Events, SessionEnd};
 use super::{Clock, ComApartment, nv12_encoder, software_encoder, video_encoder};
 use crate::audio_timeline::align_packet;
+
+pub enum VideoSource {
+    Window(Window),
+    Monitor(Monitor),
+}
+
+impl TryFrom<VideoSource> for GraphicsCaptureItemType {
+    type Error = windows::core::Error;
+
+    fn try_from(source: VideoSource) -> Result<Self, Self::Error> {
+        match source {
+            VideoSource::Window(window) => window.try_into(),
+            VideoSource::Monitor(monitor) => monitor.try_into(),
+        }
+    }
+}
 
 pub struct VideoSettings {
     path: PathBuf,
@@ -122,7 +139,7 @@ pub struct Video {
 
 impl Video {
     pub fn start(
-        window: Window,
+        source: VideoSource,
         path: PathBuf,
         events: Events,
         clock: Clock,
@@ -137,7 +154,7 @@ impl Video {
             max_fps,
         };
         let settings = Settings::new(
-            window,
+            source,
             CursorCaptureSettings::Default,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,

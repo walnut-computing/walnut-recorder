@@ -1,6 +1,6 @@
 # Walnut Recorder
 
-Windows 10/11에서 실행 중인 게임 창을 지정해 영상, 기본 재생 장치 오디오, 키보드·마우스 입력과 Present 호출 시각을 기록하는 CLI입니다. 자세한 목표는 [기획서](docs/PLAN.md)에 있습니다.
+Windows 10/11에서 주 모니터 화면과 기본 재생 장치 오디오를 기록하는 CLI입니다. 게임 창을 지정하면 해당 창의 영상, 포커스 상태의 키보드·마우스 입력, Present 호출 시각을 기록합니다. 자세한 목표는 [기획서](docs/PLAN.md)에 있습니다.
 
 ## 실행
 
@@ -8,10 +8,11 @@ Windows 10 빌드 1903 이상 또는 Windows 11, Rust stable, `PATH`상의 `ffmp
 
 ```powershell
 cargo build --release --locked
+.\target\release\walnut-recorder.exe record --h264
 .\target\release\walnut-recorder.exe record --exe Game.exe --dpi 800 --note "fov=103; audio=7.1" --out D:\rec
 ```
 
-게임을 먼저 실행합니다. `--dpi`, `--note`, `--out`은 선택 항목입니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. Ctrl+C, 대상 창 닫힘 또는 창 크기 변경 시 녹화를 마치고 MKV를 생성합니다.
+`--exe`를 생략하면 주 모니터의 바탕 화면과 앱이 한 세션에 저장됩니다. 화면 전체 모드에서는 키보드·마우스 입력을 별도로 기록하지 않습니다. `--exe`로 게임 창을 지정할 때는 게임을 먼저 실행합니다. HEVC 인코더가 없으면 `--h264`를 붙입니다. Ctrl+C를 누르거나 캡처 대상이 닫히거나 크기가 바뀌면 녹화를 마치고 MKV를 생성합니다.
 
 녹화 중 게임 부하를 줄이려면 `--max-fps 60`으로 평균 영상 프레임 수를 제한할 수 있습니다. 옵션을 생략하면 기존 캡처 속도로 녹화합니다. 프레임 제한으로 건너뛴 수는 `meta.json`의 `video_frames_skipped_by_rate_limit`에 표시됩니다.
 
@@ -19,7 +20,7 @@ cargo build --release --locked
 
 ### 메이플 아지트 마우스
 
-MAPLE AGIT MOUSE 프로그램을 실행한 상태에서 녹화를 시작하면 활성 프로필의 DPI가 `setup.json`의 `mouse.dpi`에 저장됩니다. 녹화 중에는 프로그램의 설정 DB를 250ms마다 읽고, 감지한 변경값을 `events_000.mcap`의 `/input/mouse_dpi`에 기록합니다. 이벤트 시각은 DB에서 변경을 감지한 시각입니다. `--dpi`를 지정하면 입력한 값을 사용합니다.
+MAPLE AGIT MOUSE 프로그램을 실행한 상태에서 `--exe`로 게임 창을 지정해 녹화를 시작하면 활성 프로필의 DPI가 `setup.json`의 `mouse.dpi`에 저장됩니다. 녹화 중에는 프로그램의 설정 DB를 250ms마다 읽고, 감지한 변경값을 `events_000.mcap`의 `/input/mouse_dpi`에 기록합니다. 이벤트 시각은 DB에서 변경을 감지한 시각입니다. `--dpi`를 지정하면 입력한 값을 사용합니다.
 
 ### 오버워치 설정
 

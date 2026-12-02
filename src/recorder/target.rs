@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
@@ -117,34 +117,41 @@ impl Target {
     }
 
     pub fn display(&self) -> Option<Value> {
-        let mut monitor = MONITORINFOEXW::default();
-        monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        unsafe {
-            let handle = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            GetMonitorInfoW(handle, &mut monitor.monitorInfo)
-                .ok()
-                .ok()?;
-        }
-        let mut mode = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR(monitor.szDevice.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut mode,
-            )
-        }
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let (mut settings, bounds) = display_settings(monitor)?;
+        settings["window_covers_monitor"] = json!(self.rect() == Some(bounds));
+        Some(settings)
+    }
+}
+
+pub fn display_settings(handle: HMONITOR) -> Option<(Value, [i32; 4])> {
+    let mut monitor = MONITORINFOEXW::default();
+    monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(handle, &mut monitor.monitorInfo) }
         .ok()
         .ok()?;
-        let rect = monitor.monitorInfo.rcMonitor;
-        Some(json!({
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(monitor.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    }
+    .ok()
+    .ok()?;
+    let rect = monitor.monitorInfo.rcMonitor;
+    let bounds = [rect.left, rect.top, rect.right, rect.bottom];
+    Some((
+        json!({
             "source": "probe", "width": mode.dmPelsWidth, "height": mode.dmPelsHeight,
             "refresh_hz": (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency),
-            "window_covers_monitor": self.rect() == Some([rect.left, rect.top, rect.right, rect.bottom]),
-        }))
-    }
+        }),
+        bounds,
+    ))
 }
 
 pub fn mouse_settings(dpi: Option<u32>) -> Value {

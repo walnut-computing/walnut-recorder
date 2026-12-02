@@ -18,16 +18,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows_capture::monitor::Monitor;
 
 use crate::game_adapters;
 use events::{Event, Events, SessionEnd};
 use input::Input;
-use media::{MediaTracks, Video};
+use media::{MediaTracks, Video, VideoSource};
 use present::PresentTrace;
 use target::Target;
 use upload::UploadDestination;
@@ -35,7 +37,7 @@ use upload::UploadDestination;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Record a Windows game window, system audio and focused input."
+    about = "Record the primary monitor or a specific Windows game window."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,7 +46,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start recording an already running game.
+    /// Record the primary monitor, including the desktop and apps.
     Record(RecordArgs),
     /// Upload a previously finalized session and wait for the result.
     Upload {
@@ -57,11 +59,12 @@ enum Commands {
 
 #[derive(Args)]
 struct RecordArgs {
+    /// Record a specific running game window instead of the primary monitor.
     #[arg(long)]
-    exe: String,
+    exe: Option<String>,
     #[arg(long, default_value = "recordings")]
     out: PathBuf,
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, requires = "exe", value_parser = clap::value_parser!(u32).range(1..))]
     dpi: Option<u32>,
     /// Save the in-game Overwatch mouse sensitivity entered by the user.
     #[arg(long, value_name = "VALUE")]
@@ -155,12 +158,35 @@ fn record(args: RecordArgs) -> Result<()> {
     } = args;
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _com = ComApartment::new()?;
-    let target = Target::find(&exe)?;
-    let mut adapter = game_adapters::for_executable(&target.path);
-    let mut game_settings = adapter.read_settings();
+    let target = exe.as_deref().map(Target::find).transpose()?;
+    let (video_source, target_setup, display, title) = match &target {
+        Some(target) => (
+            VideoSource::Window(target.window),
+            json!({"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()}),
+            target.display(),
+            target.title.as_str(),
+        ),
+        None => {
+            let monitor = Monitor::primary().context("Finding the primary monitor")?;
+            let display = target::display_settings(HMONITOR(monitor.as_raw_hmonitor()))
+                .map(|(settings, _)| settings);
+            (
+                VideoSource::Monitor(monitor),
+                json!({"source": "probe", "monitor": "primary"}),
+                display,
+                "the primary monitor",
+            )
+        }
+    };
+    let mut adapter = target
+        .as_ref()
+        .map(|target| game_adapters::for_executable(&target.path));
+    let mut game_settings = adapter.as_ref().and_then(|adapter| adapter.read_settings());
     if let Some(sensitivity) = overwatch_sensitivity {
         ensure!(
-            adapter.id() == "overwatch",
+            adapter
+                .as_ref()
+                .is_some_and(|adapter| adapter.id() == "overwatch"),
             "--overwatch-sensitivity requires Overwatch.exe"
         );
         ensure!(
@@ -173,24 +199,27 @@ fn record(args: RecordArgs) -> Result<()> {
     }
     media::check_ffmpeg()?;
     let clock = Clock::new()?;
-    let agit = if dpi.is_none() {
+    let agit = if target.is_some() && dpi.is_none() {
         agit_dpi::AgitDpi::detect()
     } else {
         None
     };
     let agit_dpi = agit.as_ref().and_then(agit_dpi::AgitDpi::read);
-    let mut mouse = target::mouse_settings(dpi);
-    if let Some(value) = agit_dpi {
-        mouse["dpi"] = json!({"source": agit_dpi::SOURCE, "value": value});
-    }
+    let mouse = target.as_ref().map(|_| {
+        let mut settings = target::mouse_settings(dpi);
+        if let Some(value) = agit_dpi {
+            settings["dpi"] = json!({"source": agit_dpi::SOURCE, "value": value});
+        }
+        settings
+    });
     fs::create_dir_all(&out)?;
     let session = fs::canonicalize(&out)?.join(format!("session_{}", clock.start_ns));
     fs::create_dir(&session)?;
     let mut setup = json!({
         "format_version": 1,
         "clock": {"qpc_frequency": clock.hz, "start_qpc": clock.start_qpc, "start_unix_ns": clock.start_ns},
-        "target": {"source": "probe", "exe": target.path, "pid": target.pid, "window_title": target.title, "window_rect": target.rect()},
-        "display": target.display(),
+        "target": target_setup,
+        "display": display,
         "mouse": mouse,
         "video": {"codec": if h264 { "h264" } else { "hevc" }, "nominal_fps": 120, "max_fps": max_fps},
         "game_settings": game_settings,
@@ -203,7 +232,11 @@ fn record(args: RecordArgs) -> Result<()> {
     ctrlc::set_handler(move || {
         signal.stop();
     })?;
-    let input = Input::register().context("Registering keyboard and mouse Raw Input")?;
+    let input = target
+        .as_ref()
+        .map(|_| Input::register())
+        .transpose()
+        .context("Registering keyboard and mouse Raw Input")?;
     let (events, writer) = Events::start(&session.join("events_000.mcap"), clock, end.clone())?;
     let dpi_watcher = agit.and_then(|agit| match agit.watch(events.clone(), agit_dpi) {
         Ok(watcher) => Some(watcher),
@@ -217,7 +250,7 @@ fn record(args: RecordArgs) -> Result<()> {
     let mut errors = BTreeMap::new();
     let video = report(
         Video::start(
-            target.window,
+            video_source,
             video_path.clone(),
             events.clone(),
             clock,
@@ -238,13 +271,16 @@ fn record(args: RecordArgs) -> Result<()> {
         setup["audio"] = audio_setup;
         worker
     });
-    let present = match PresentTrace::start(target.pid, events.clone()) {
-        Ok(trace) => Some(trace),
-        Err(error) => {
-            eprintln!("Present timing is unavailable: {error:#}");
-            None
-        }
-    };
+    let present =
+        target.as_ref().and_then(
+            |target| match PresentTrace::start(target.pid, events.clone()) {
+                Ok(trace) => Some(trace),
+                Err(error) => {
+                    eprintln!("Present timing is unavailable: {error:#}");
+                    None
+                }
+            },
+        );
     setup["present_trace"] = json!(present.is_some());
     let setup_written = report(
         write_json(&session.join("setup.json"), &setup),
@@ -255,34 +291,40 @@ fn record(args: RecordArgs) -> Result<()> {
     if video.is_some() || audio.is_some() {
         println!(
             "Recording {}. Press Ctrl+C to stop.\n{}",
-            target.title,
+            title,
             session.display()
         );
     }
     let mut audio_stop_reported = false;
-    let focused_ticks = input.run(&target, &events, &end, clock, || {
-        if !setup_written || end.is_stopped() || writer.is_finished() {
-            return true;
-        }
-        let now = Clock::now();
-        if let Some(data) = adapter.poll(now) {
-            events.send(now, Event::Game { data });
-        }
-        let audio_stopped = audio.as_ref().is_none_or(|audio| audio.is_finished());
-        let video_stopped = video.as_ref().is_some_and(|video| video.is_finished())
-            || video_callback
-                .as_ref()
-                .and_then(|callback| callback.try_lock())
-                .is_some_and(|video| video.encoder_finished());
-        if video_stopped || (video.is_none() && audio_stopped) || end.is_stopped() {
-            return true;
-        }
-        if audio.is_some() && audio_stopped && video.is_some() && !audio_stop_reported {
-            eprintln!("Audio capture ended. Video capture continues.");
-            audio_stop_reported = true;
-        }
-        false
-    });
+    let focused_ticks = Input::run(
+        input.as_ref().zip(target.as_ref()),
+        &events,
+        &end,
+        clock,
+        || {
+            if !setup_written || end.is_stopped() || writer.is_finished() {
+                return true;
+            }
+            let now = Clock::now();
+            if let Some(data) = adapter.as_mut().and_then(|adapter| adapter.poll(now)) {
+                events.send(now, Event::Game { data });
+            }
+            let audio_stopped = audio.as_ref().is_none_or(|audio| audio.is_finished());
+            let video_stopped = video.as_ref().is_some_and(|video| video.is_finished())
+                || video_callback
+                    .as_ref()
+                    .and_then(|callback| callback.try_lock())
+                    .is_some_and(|video| video.encoder_finished());
+            if video_stopped || (video.is_none() && audio_stopped) || end.is_stopped() {
+                return true;
+            }
+            if audio.is_some() && audio_stopped && video.is_some() && !audio_stop_reported {
+                eprintln!("Audio capture ended. Video capture continues.");
+                audio_stop_reported = true;
+            }
+            false
+        },
+    );
     let end_qpc = end.stop();
     drop(input);
     if let Some((stop, worker)) = dpi_watcher {
@@ -355,8 +397,10 @@ fn record(args: RecordArgs) -> Result<()> {
         (audio.first_qpc, audio.frames)
     });
     let mut meta = json!({
-        "exe": target.path, "window_title": target.title, "adapter": adapter.id(),
-        "game_summary": adapter.summarize(), "note": note,
+        "exe": target.as_ref().map(|target| &target.path),
+        "window_title": target.as_ref().map(|target| &target.title),
+        "adapter": adapter.as_ref().map(|adapter| adapter.id()),
+        "game_summary": adapter.as_ref().and_then(|adapter| adapter.summarize()), "note": note,
         "start_qpc": clock.start_qpc, "end_qpc": end_qpc, "end_unix_ns": clock.unix_ns(end_qpc),
         "focused_qpc_ticks": focused_ticks, "media_start_qpc": tracks.start(),
         "video_start_qpc": video_start, "audio_start_qpc": audio_start,
